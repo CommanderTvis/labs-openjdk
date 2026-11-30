@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019, 2024, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2019, 2025, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -32,17 +32,20 @@
 #import "MTLSurfaceData.h"
 #include "jlong.h"
 
+extern BOOL isDisplaySyncEnabled();
 jboolean MTLSD_InitMTLWindow(JNIEnv *env, BMTLSDOps *bmtlsdo);
 void MTLSD_SetNativeDimensions(JNIEnv *env, BMTLSDOps *bmtlsdo, jint w, jint h);
 
-static jboolean MTLSurfaceData_initTexture(BMTLSDOps *bmtlsdo, jboolean isOpaque, jboolean rtt, jint width, jint height) {
+static jboolean MTLSurfaceData_initTexture(BMTLSDOps *bmtlsdo, jboolean isOpaque, jint sfType, jint width, jint height) {
     @autoreleasepool {
         if (bmtlsdo == NULL) {
             J2dRlsTraceLn(J2D_TRACE_ERROR, "MTLSurfaceData_initTexture: ops are null");
             return JNI_FALSE;
         }
         if (width <= 0 || height <= 0) {
-            J2dRlsTraceLn2(J2D_TRACE_ERROR, "MTLSurfaceData_initTexture: texture dimensions is incorrect, w=%d, h=%d", width, height);
+            J2dRlsTraceLn(J2D_TRACE_ERROR,
+                          "MTLSurfaceData_initTexture: texture dimensions is incorrect, w=%d, h=%d",
+                          width, height);
             return JNI_FALSE;
         }
 
@@ -62,8 +65,9 @@ static jboolean MTLSurfaceData_initTexture(BMTLSDOps *bmtlsdo, jboolean isOpaque
         width = (width <= MTL_GPU_FAMILY_MAC_TXT_SIZE) ? width : 0;
         height = (height <= MTL_GPU_FAMILY_MAC_TXT_SIZE) ? height : 0;
 
-        J2dTraceLn3(J2D_TRACE_VERBOSE, "  desired texture dimensions: w=%d h=%d max=%d",
-                width, height, MTL_GPU_FAMILY_MAC_TXT_SIZE);
+        J2dTraceLn(J2D_TRACE_VERBOSE,
+                   "  desired texture dimensions: w=%d h=%d max=%d",
+                   width, height, MTL_GPU_FAMILY_MAC_TXT_SIZE);
 
         // if either dimension is 0, we cannot allocate a texture with the
         // requested dimensions
@@ -76,7 +80,11 @@ static jboolean MTLSurfaceData_initTexture(BMTLSDOps *bmtlsdo, jboolean isOpaque
         textureDescriptor.usage = MTLTextureUsageUnknown;
         textureDescriptor.storageMode = MTLStorageModePrivate;
         bmtlsdo->pTexture = [ctx.device newTextureWithDescriptor: textureDescriptor];
-
+        if (sfType == MTLSD_FLIP_BACKBUFFER && !isDisplaySyncEnabled()) {
+            bmtlsdo->pOutTexture = [ctx.device newTextureWithDescriptor: textureDescriptor];
+        } else {
+            bmtlsdo->pOutTexture = NULL;
+        }
         MTLTextureDescriptor *stencilDataDescriptor =
             [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Uint width:width height:height mipmapped:NO];
         stencilDataDescriptor.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
@@ -91,9 +99,10 @@ static jboolean MTLSurfaceData_initTexture(BMTLSDOps *bmtlsdo, jboolean isOpaque
         bmtlsdo->isOpaque = isOpaque;
         bmtlsdo->width = width;
         bmtlsdo->height = height;
-        bmtlsdo->drawableType = rtt ? MTLSD_RT_TEXTURE : MTLSD_TEXTURE;
+        bmtlsdo->drawableType = sfType;
 
-        J2dTraceLn6(J2D_TRACE_VERBOSE, "MTLSurfaceData_initTexture: w=%d h=%d bp=%p [tex=%p] opaque=%d rtt=%d", width, height, bmtlsdo, bmtlsdo->pTexture, isOpaque, rtt);
+        J2dTraceLn(J2D_TRACE_VERBOSE, "MTLSurfaceData_initTexture: w=%d h=%d bp=%p [tex=%p] opaque=%d sfType=%d",
+                   width, height, bmtlsdo, bmtlsdo->pTexture, isOpaque, sfType);
         return JNI_TRUE;
     }
 }
@@ -108,7 +117,7 @@ Java_sun_java2d_metal_MTLSurfaceData_initTexture(
     jlong pData, jboolean isOpaque,
     jint width, jint height
 ) {
-    if (!MTLSurfaceData_initTexture((BMTLSDOps *)pData, isOpaque, JNI_FALSE, width, height))
+    if (!MTLSurfaceData_initTexture((BMTLSDOps *)pData, isOpaque, MTLSD_TEXTURE, width, height))
         return JNI_FALSE;
     MTLSD_SetNativeDimensions(env, (BMTLSDOps *)pData, width, height);
     return JNI_TRUE;
@@ -125,7 +134,16 @@ Java_sun_java2d_metal_MTLSurfaceData_initRTexture
      jlong pData, jboolean isOpaque,
      jint width, jint height)
 {
-    if (!MTLSurfaceData_initTexture((BMTLSDOps *)pData, isOpaque, JNI_TRUE, width, height))
+    if (!MTLSurfaceData_initTexture((BMTLSDOps *)pData, isOpaque, MTLSD_RT_TEXTURE, width, height))
+        return JNI_FALSE;
+    MTLSD_SetNativeDimensions(env, (BMTLSDOps *)pData, width, height);
+    return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_sun_java2d_metal_MTLSurfaceData_initFlipBackbuffer
+    (JNIEnv *env, jobject mtlsd, jlong pData, jboolean isOpaque, jint width, jint height) {
+    if (!MTLSurfaceData_initTexture((BMTLSDOps *)pData, isOpaque, MTLSD_FLIP_BACKBUFFER, width, height))
         return JNI_FALSE;
     MTLSD_SetNativeDimensions(env, (BMTLSDOps *)pData, width, height);
     return JNI_TRUE;
@@ -167,7 +185,8 @@ MTLSD_SetNativeDimensions(JNIEnv *env, BMTLSDOps *mtlsdo,
 void
 MTLSD_Delete(JNIEnv *env, BMTLSDOps *bmtlsdo)
 {
-    J2dTraceLn3(J2D_TRACE_VERBOSE, "MTLSD_Delete: type=%d %p [tex=%p]", bmtlsdo->drawableType, bmtlsdo, bmtlsdo->pTexture);
+    J2dTraceLn(J2D_TRACE_VERBOSE, "MTLSD_Delete: type=%d %p [tex=%p]",
+               bmtlsdo->drawableType, bmtlsdo, bmtlsdo->pTexture);
     if (bmtlsdo->drawableType == MTLSD_WINDOW) {
         bmtlsdo->drawableType = MTLSD_UNDEFINED;
     } else if (
@@ -176,6 +195,10 @@ MTLSD_Delete(JNIEnv *env, BMTLSDOps *bmtlsdo)
             || bmtlsdo->drawableType == MTLSD_FLIP_BACKBUFFER
     ) {
         [(NSObject *)bmtlsdo->pTexture release];
+        if (bmtlsdo->pOutTexture != NULL) {
+            [(NSObject *)bmtlsdo->pOutTexture release];
+            bmtlsdo->pOutTexture = NULL;
+        }
         [(NSObject *)bmtlsdo->pStencilTexture release];
         [(NSObject *)bmtlsdo->pStencilData release];
         bmtlsdo->pTexture = NULL;
@@ -192,15 +215,8 @@ MTLSD_Delete(JNIEnv *env, BMTLSDOps *bmtlsdo)
 void
 MTLSD_Dispose(JNIEnv *env, SurfaceDataOps *ops)
 {
-    BMTLSDOps *bmtlsdo = (BMTLSDOps *)ops;
-    jobject graphicsConfig = bmtlsdo->graphicsConfig;
-
     JNU_CallStaticMethodByName(env, NULL, "sun/java2d/metal/MTLSurfaceData",
-                               "dispose",
-                               "(JLsun/java2d/metal/MTLGraphicsConfig;)V",
-                               ptr_to_jlong(ops), graphicsConfig);
-    (*env)->DeleteGlobalRef(env, graphicsConfig);
-    bmtlsdo->graphicsConfig = NULL;
+                               "dispose", "(J)V", ptr_to_jlong(ops));
 }
 
 /**
@@ -275,7 +291,8 @@ MTLSD_InitMTLWindow(JNIEnv *env, BMTLSDOps *bmtlsdo)
             bmtlsdo->height = surfaceBounds.size.height;
     JNI_COCOA_EXIT(env);
 
-    J2dTraceLn2(J2D_TRACE_VERBOSE, "  created window: w=%d h=%d", bmtlsdo->width, bmtlsdo->height);
+    J2dTraceLn(J2D_TRACE_VERBOSE, "  created window: w=%d h=%d",
+               bmtlsdo->width, bmtlsdo->height);
     return JNI_TRUE;
 }
 
@@ -301,21 +318,12 @@ Java_sun_java2d_metal_MTLSurfaceData_initOps
         return;
     }
 
-    J2dTraceLn1(J2D_TRACE_INFO, "MTLSurfaceData_initOps p=%p", bmtlsdo);
-    J2dTraceLn1(J2D_TRACE_INFO, "  pPeerData=%p", jlong_to_ptr(pPeerData));
-    J2dTraceLn1(J2D_TRACE_INFO, "  layerPtr=%p", jlong_to_ptr(layerPtr));
-    J2dTraceLn2(J2D_TRACE_INFO, "  xoff=%d, yoff=%d", (int)xoff, (int)yoff);
+    J2dTraceLn(J2D_TRACE_INFO, "MTLSurfaceData_initOps p=%p", bmtlsdo);
+    J2dTraceLn(J2D_TRACE_INFO, "  pPeerData=%p", jlong_to_ptr(pPeerData));
+    J2dTraceLn(J2D_TRACE_INFO, "  layerPtr=%p", jlong_to_ptr(layerPtr));
+    J2dTraceLn(J2D_TRACE_INFO, "  xoff=%d, yoff=%d", (int)xoff, (int)yoff);
 
-    gc = (*env)->NewGlobalRef(env, gc);
-    if (gc == NULL) {
-        free(mtlsdo);
-        JNU_ThrowOutOfMemoryError(env, "Initialization of SurfaceData failed.");
-        return;
-    }
-
-    // later the graphicsConfig will be used for deallocation of mtlsdo
     bmtlsdo->privOps = mtlsdo;
-    bmtlsdo->graphicsConfig = gc;
 
     bmtlsdo->sdOps.Lock               = MTLSD_Lock;
     bmtlsdo->sdOps.GetRasInfo         = MTLSD_GetRasInfo;
@@ -335,6 +343,8 @@ Java_sun_java2d_metal_MTLSurfaceData_initOps
     }
 }
 
+extern void replaceTexture(MTLContext *mtlc, id<MTLTexture> dest, void* pRaster, int width, int height, int dx1, int dy1, int dx2, int dy2);
+
 JNIEXPORT void JNICALL
 Java_sun_java2d_metal_MTLSurfaceData_clearWindow
 (JNIEnv *env, jobject mtlsd)
@@ -346,6 +356,43 @@ Java_sun_java2d_metal_MTLSurfaceData_clearWindow
 
     mtlsdo->peerData = NULL;
     mtlsdo->layer = NULL;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_sun_java2d_metal_MTLSurfaceData_loadNativeRasterWithRects
+        (JNIEnv *env, jclass clazz,
+         jlong sdops, jlong pRaster, jint width, jint height, jlong pRects, jint rectsCount)
+{
+    BMTLSDOps *dstOps = (BMTLSDOps *)jlong_to_ptr(sdops);
+    if (dstOps == NULL || pRaster == 0) {
+        J2dRlsTraceLn(J2D_TRACE_ERROR, "MTLSurfaceData_loadNativeRasterWithRects: params are null");
+        return JNI_FALSE;
+    }
+
+    id<MTLTexture> dest = dstOps->pTexture;
+    if (dest == NULL) {
+        J2dTraceLn(J2D_TRACE_ERROR, "MTLSurfaceData_loadNativeRasterWithRects: dest is null");
+        return JNI_FALSE;
+    }
+
+    MTLSDOps *dstMTLOps = (MTLSDOps *)dstOps->privOps;
+    MTLContext *ctx = dstMTLOps->configInfo->context;
+    if (pRects == 0 || rectsCount < 1) {
+        J2dTraceLn(J2D_TRACE_VERBOSE, "MTLSurfaceData_loadNativeRasterWithRects: do full copy of raster:");
+        replaceTexture(ctx, dest, (void*)pRaster, (int)width, (int)height, 0, 0, (int)width, (int)height);
+    } else {
+        int32_t *pr = (int32_t *) pRects;
+        for (int c = 0; c < rectsCount; ++c) {
+            int32_t x = *(pr++);
+            int32_t y = *(pr++);
+            int32_t w = *(pr++);
+            int32_t h = *(pr++);
+            //fprintf(stderr, "MTLSurfaceData_loadNativeRasterWithRects: process rect %d %d %d %d\n", x, y, w, h);
+            replaceTexture(ctx, dest, (void*)pRaster, (int)width, (int)height, x, y, x + w, y + h);
+        }
+    }
+
+    return JNI_TRUE;
 }
 
 NSString * getSurfaceDescription(const BMTLSDOps * bmtlsdOps) {

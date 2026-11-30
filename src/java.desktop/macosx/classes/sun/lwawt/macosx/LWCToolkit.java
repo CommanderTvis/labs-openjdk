@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2011, 2024, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2011, 2025, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -75,6 +75,7 @@ import java.awt.peer.DesktopPeer;
 import java.awt.peer.DialogPeer;
 import java.awt.peer.FileDialogPeer;
 import java.awt.peer.FontPeer;
+import java.awt.peer.FramePeer;
 import java.awt.peer.MenuBarPeer;
 import java.awt.peer.MenuItemPeer;
 import java.awt.peer.MenuPeer;
@@ -85,31 +86,23 @@ import java.awt.peer.TaskbarPeer;
 import java.awt.peer.TrayIconPeer;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.UndeclaredThrowableException;
-import java.net.MalformedURLException;
 import java.net.URL;
-import java.util.HashMap;
-import java.util.Locale;
-import java.util.Map;
-import java.util.MissingResourceException;
-import java.util.Objects;
-import java.util.ResourceBundle;
+import java.util.*;
 import java.util.concurrent.Callable;
-
+import java.util.concurrent.CompletableFuture;
+import java.net.MalformedURLException;
 import javax.swing.UIManager;
 
 import com.apple.laf.AquaMenuBarUI;
-import sun.awt.AWTAccessor;
-import sun.awt.AppContext;
-import sun.awt.CGraphicsDevice;
-import sun.awt.LightweightFrame;
-import sun.awt.PlatformGraphicsInfo;
-import sun.awt.SunToolkit;
+import sun.awt.*;
 import sun.awt.datatransfer.DataTransferer;
 import sun.awt.dnd.SunDragSourceContextPeer;
 import sun.awt.util.ThreadGroupUtils;
+import sun.java2d.MacOSFlags;
 import sun.java2d.metal.MTLRenderQueue;
 import sun.java2d.opengl.OGLRenderQueue;
-import sun.lwawt.LWComponentPeer;
+import sun.java2d.pipe.RenderQueue;
+import sun.lwawt.LWComponentPeerAPI;
 import sun.lwawt.LWCursorManager;
 import sun.lwawt.LWToolkit;
 import sun.lwawt.LWWindowPeer;
@@ -117,6 +110,7 @@ import sun.lwawt.LWWindowPeer.PeerType;
 import sun.lwawt.PlatformComponent;
 import sun.lwawt.PlatformDropTarget;
 import sun.lwawt.PlatformWindow;
+import sun.util.logging.PlatformLogger;
 
 @SuppressWarnings("serial") // JDK implementation class
 final class NamedCursor extends Cursor {
@@ -139,6 +133,67 @@ public final class LWCToolkit extends LWToolkit {
     private static native void initIDs();
     private static native void initAppkit(ThreadGroup appKitThreadGroup, boolean headless);
     private static CInputMethodDescriptor sInputMethodDescriptor;
+
+    private static native boolean switchKeyboardLayoutNative(String layoutName);
+
+    private static native String getKeyboardLayoutNativeId();
+
+    private static native String[] getKeyboardLayoutListNative(boolean includeAll);
+
+    private static native boolean setKeyboardLayoutEnabledNative(String layoutName, boolean enabled);
+
+    public static void switchKeyboardLayout (String layoutName) {
+        if (layoutName == null || layoutName.isEmpty()) {
+            throw new RuntimeException("A valid layout ID is expected. Found:  " + layoutName);
+        }
+        if (!switchKeyboardLayoutNative(layoutName)) {
+            throw new RuntimeException("Couldn't switch layout to " + layoutName);
+        }
+    }
+
+    public static String getKeyboardLayoutId () {
+        return getKeyboardLayoutNativeId();
+    }
+
+    public static List<String> getKeyboardLayoutList(boolean includeAll) {
+        String[] result = getKeyboardLayoutListNative(includeAll);
+        if (result == null) {
+            return new ArrayList<>();
+        }
+        return Arrays.asList(result);
+    }
+
+    public static void enableKeyboardLayout(String layoutName) {
+        if (layoutName == null || layoutName.isEmpty()) {
+            throw new RuntimeException("A valid layout ID is expected. Found:  " + layoutName);
+        }
+        if (!setKeyboardLayoutEnabledNative(layoutName, true)) {
+            throw new RuntimeException("Couldn't enable layout " + layoutName);
+        }
+    }
+
+    public static void disableKeyboardLayout(String layoutName) {
+        if (layoutName == null || layoutName.isEmpty()) {
+            throw new RuntimeException("A valid layout ID is expected. Found:  " + layoutName);
+        }
+        if (!setKeyboardLayoutEnabledNative(layoutName, false)) {
+            throw new RuntimeException("Couldn't disable layout " + layoutName);
+        }
+    }
+
+    public static boolean isKeyboardLayoutEnabled(String layoutName) {
+        return getKeyboardLayoutList(false).contains(layoutName);
+    }
+
+    public static boolean isKeyboardLayoutInstalled(String layoutName) {
+        return getKeyboardLayoutList(true).contains(layoutName);
+    }
+
+    // Listens to EDT state in invokeAndWait() and disposes the invocation event
+    // when EDT becomes free but the invocation event is not yet dispatched (considered lost).
+    // This prevents a deadlock and makes the invocation return some default result.
+    private static final boolean DISPOSE_INVOCATION_ON_EDT_FREE =
+        Boolean.getBoolean("sun.lwawt.macosx.LWCToolkit.invokeAndWait.disposeOnEDTFree");
 
     static {
         System.err.flush();
@@ -179,10 +234,11 @@ public final class LWCToolkit extends LWToolkit {
             = !Boolean.parseBoolean(
                     System.getProperty("javafx.embed.singleThread", "false"));
 
+    private static final PlatformLogger log = PlatformLogger.getLogger(LWCToolkit.class.getName());
+
     public LWCToolkit() {
         final String extraButtons = "sun.awt.enableExtraMouseButtons";
-            areExtraMouseButtonsEnabled =
-                 Boolean.parseBoolean(System.getProperty(extraButtons, "true"));
+            areExtraMouseButtonsEnabled = Boolean.parseBoolean(System.getProperty(extraButtons, "true"));
             //set system property if not yet assigned
             System.setProperty(extraButtons, "" + areExtraMouseButtonsEnabled);
             initAppkit(ThreadGroupUtils.getRootThreadGroup(),
@@ -261,6 +317,29 @@ public final class LWCToolkit extends LWToolkit {
                     || peerType == PeerType.FRAME);
             return new CPlatformWindow();
         }
+    }
+
+    @Override
+    protected LWWindowPeer createDelegatedPeer(Window target,
+                                               PlatformComponent platformComponent,
+                                               PlatformWindow platformWindow,
+                                               PeerType peerType) {
+        LWCWindowPeer peer =
+                new LWCWindowPeer(target, platformComponent, platformWindow, peerType);
+        targetCreatedPeer(target, peer);
+        peer.initialize();
+        return peer;
+    }
+
+    @Override
+    public FramePeer createLightweightFrame(LightweightFrame target) {
+        PlatformComponent platformComponent = createLwPlatformComponent();
+        PlatformWindow platformWindow = createPlatformWindow(PeerType.LW_FRAME);
+        LWCLightweightFramePeer peer =
+                new LWCLightweightFramePeer(target, platformComponent, platformWindow);
+        targetCreatedPeer(target, peer);
+        peer.initialize();
+        return peer;
     }
 
     LWWindowPeer createEmbeddedFrame(CEmbeddedFrame target) {
@@ -474,15 +553,16 @@ public final class LWCToolkit extends LWToolkit {
     public Insets getScreenInsets(final GraphicsConfiguration gc) {
         GraphicsDevice gd = gc.getDevice();
         if (!(gd instanceof CGraphicsDevice)) {
-            return super.getScreenInsets(gc);
+            return AWTThreading.executeWaitToolkit(() -> super.getScreenInsets(gc));
         }
-        return ((CGraphicsDevice)gd).getScreenInsets();
+        CGraphicsDevice cgd = (CGraphicsDevice) gd;
+        return cgd.getScreenInsets();
     }
 
     @Override
     public void sync() {
         // flush the rendering pipeline
-        if (CGraphicsDevice.usingMetalPipeline()) {
+        if (CGraphicsEnvironment.usingMetalPipeline()) {
             MTLRenderQueue.sync();
         } else {
             OGLRenderQueue.sync();
@@ -501,6 +581,8 @@ public final class LWCToolkit extends LWToolkit {
     }
 
     private native boolean isCapsLockOn();
+
+    private static native boolean setCapsLockState(boolean on);
 
     /*
      * NOTE: Among the keys this method is supposed to check,
@@ -525,6 +607,25 @@ public final class LWCToolkit extends LWToolkit {
 
             default:
                 throw new IllegalArgumentException("invalid key for Toolkit.getLockingKeyState");
+        }
+    }
+
+    @Override
+    public void setLockingKeyState(int keyCode, boolean on) throws UnsupportedOperationException {
+        switch (keyCode) {
+            case KeyEvent.VK_NUM_LOCK:
+            case KeyEvent.VK_SCROLL_LOCK:
+            case KeyEvent.VK_KANA_LOCK:
+                throw new UnsupportedOperationException("Toolkit.setLockingKeyState");
+
+            case KeyEvent.VK_CAPS_LOCK:
+                if (!setCapsLockState(on)) {
+                    throw new RuntimeException("failed to set caps lock state");
+                }
+                break;
+
+            default:
+                throw new IllegalArgumentException("invalid key for Toolkit.setLockingKeyState");
         }
     }
 
@@ -639,19 +740,31 @@ public final class LWCToolkit extends LWToolkit {
         if (a == b) return true;
 
         final boolean[] ret = new boolean[1];
-
-        try {  invokeAndWait(new Runnable() { @Override
-                                              public void run() { synchronized(ret) {
-            ret[0] = a.equals(b);
-        }}}, c); } catch (Exception e) { e.printStackTrace(); }
+        try {
+            // check invokeAndWait: OK (operations look not requiring locks or main thread):
+            invokeAndWait(new Runnable() {
+                @Override
+                public void run() {
+                    synchronized(ret) {
+                        ret[0] = a.equals(b);
+                    }
+                }
+             }, c);
+        } catch (Exception e) {
+            log.severe("LWCToolkit.doEquals: exception occurred: ", e);
+        }
 
         synchronized(ret) { return ret[0]; }
     }
 
     public static <T> T invokeAndWait(final Callable<T> callable,
                                       Component component) throws Exception {
+        return invokeAndWait(callable, component, 0);
+    }
+
+    public static <T> T invokeAndWait(final Callable<T> callable, Component component, int timeoutSeconds) throws Exception {
         final CallableWrapper<T> wrapper = new CallableWrapper<>(callable);
-        invokeAndWait(wrapper, component);
+        invokeAndWait(wrapper, component, timeoutSeconds);
         return wrapper.getResult();
     }
 
@@ -677,39 +790,117 @@ public final class LWCToolkit extends LWToolkit {
             if (e != null) throw e;
             return object;
         }
+
+        @Override
+        public String toString() {
+            return "CallableWrapper{" + callable + "}";
+        }
     }
 
     /**
-     * Kicks an event over to the appropriate event queue and waits for it to
+     * Kicks an event over to the appropriate eventqueue and waits for it to
      * finish To avoid deadlocking, we manually run the NSRunLoop while waiting
      * Any selector invoked using ThreadUtilities performOnMainThread will be
      * processed in doAWTRunLoop The InvocationEvent will call
      * LWCToolkit.stopAWTRunLoop() when finished, which will stop our manual
-     * run loop. Does not dispatch native events while in the loop
+     * runloop Does not dispatch native events while in the loop
      */
     public static void invokeAndWait(Runnable runnable, Component component)
+            throws InvocationTargetException
+    {
+        invokeAndWait(runnable, component, false, 0.0);
+    }
+
+    /* 25.04: keep public methods with (int timeoutSeconds) */
+    @Deprecated(since = "25")
+    public static void invokeAndWait(Runnable runnable, Component component, int timeoutSeconds)
+            throws InvocationTargetException
+    {
+        invokeAndWait(runnable, component, false, timeoutSeconds);
+    }
+
+    @Deprecated(since = "25")
+    public static void invokeAndWait(Runnable runnable, Component component, boolean processEvents, int timeoutSeconds)
             throws InvocationTargetException {
-        Objects.requireNonNull(component, "Null component provided to invokeAndWait");
+        final double timeout = (timeoutSeconds > 0) ? timeoutSeconds : 0.0;
+        invokeAndWait(runnable, component, processEvents, timeout);
+    }
+
+    /* 25.04: added public methods with (double timeoutSeconds) to have more precise timeouts */
+
+    public static void invokeAndWait(Runnable runnable, Component component, double timeoutSeconds)
+            throws InvocationTargetException
+    {
+        invokeAndWait(runnable, component, false, timeoutSeconds);
+    }
+
+    public static void invokeAndWait(Runnable runnable, Component component, boolean processEvents, double timeoutSeconds)
+            throws InvocationTargetException
+    {
+        if (log.isLoggable(PlatformLogger.Level.FINE)) {
+            log.fine("invokeAndWait started: {0}", runnable);
+        }
+
+        if (isBlockingEventDispatchThread()) {
+            String msg = "invokeAndWait is discarded as the EventDispatch thread is currently blocked";
+            if (log.isLoggable(PlatformLogger.Level.FINE)) {
+                log.fine(msg, new Throwable());
+                log.fine(AWTThreading.getInstance(component).printEventDispatchThreadStackTrace().toString());
+            } else if (log.isLoggable(PlatformLogger.Level.INFO)) {
+                StackTraceElement[] stack = new Throwable().getStackTrace();
+                log.info(msg + ". Originated at " + stack[stack.length - 1]);
+                Thread dispatchThread = AWTThreading.getInstance(component).getEventDispatchThread();
+                log.info(dispatchThread.getName() + " at: " + dispatchThread.getStackTrace()[0].toString());
+            }
+            return;
+        }
+
+        AWTThreading.TrackedInvocationEvent invocationEvent =
+            AWTThreading.createAndTrackInvocationEvent(component, runnable, true);
 
         long mediator = createAWTRunLoopMediator();
-        InvocationEvent invocationEvent =
-                new InvocationEvent(component,
-                        runnable,
-                        () -> {
-                            if (mediator != 0) {
-                                stopAWTRunLoop(mediator);
-                            }
-                        },
-                        true);
+        invocationEvent.onDone(() -> stopAWTRunLoop(mediator));
 
-        AppContext appContext = SunToolkit.targetToAppContext(component);
-        SunToolkit.postEvent(appContext, invocationEvent);
-        // 3746956 - flush events from PostEventQueue to prevent them from getting stuck and causing a deadlock
-        SunToolkit.flushPendingEvents(appContext);
-        doAWTRunLoop(mediator, false);
+        if (component != null) {
+            AppContext appContext = SunToolkit.targetToAppContext(component);
+            SunToolkit.postEvent(appContext, invocationEvent);
+
+            // 3746956 - flush events from PostEventQueue to prevent them from getting stuck and causing a deadlock
+            SunToolkit.flushPendingEvents(appContext);
+        }
+        else {
+            // This should be the equivalent to EventQueue.invokeAndWait
+            ((LWCToolkit)Toolkit.getDefaultToolkit()).getSystemEventQueueForInvokeAndWait().postEvent(invocationEvent);
+        }
+
+        if (DISPOSE_INVOCATION_ON_EDT_FREE) {
+            CompletableFuture<Void> eventDispatchThreadFreeFuture =
+              AWTThreading.getInstance(component).onEventDispatchThreadFree(() -> {
+                  if (!invocationEvent.isCompleted(true)) {
+                      // EventQueue is now empty but the posted InvocationEvent is still not dispatched,
+                      // consider it lost then.
+                      invocationEvent.dispose("InvocationEvent was lost");
+                  }
+              });
+            invocationEvent.onDone(() -> eventDispatchThreadFreeFuture.cancel(false));
+        }
+
+        if (!doAWTRunLoop(mediator, processEvents, timeoutSeconds)) {
+            invocationEvent.dispose("InvocationEvent has timed out");
+        }
+
+        if (log.isLoggable(PlatformLogger.Level.FINE)) {
+            log.fine("invokeAndWait finished: {0}", runnable);
+        }
 
         checkException(invocationEvent);
     }
+
+    private static native boolean isBlockingEventDispatchThread();
+
+    public static native boolean isBlockingMainThread();
+
+    static native String getThreadTraceContexts();
 
     public static void invokeLater(Runnable event, Component component)
             throws InvocationTargetException {
@@ -723,6 +914,10 @@ public final class LWCToolkit extends LWToolkit {
         SunToolkit.flushPendingEvents(appContext);
 
         checkException(invocationEvent);
+    }
+
+    EventQueue getSystemEventQueueForInvokeAndWait() {
+        return getSystemEventQueueImpl();
     }
 
     /**
@@ -748,6 +943,11 @@ public final class LWCToolkit extends LWToolkit {
      * @param delay a delay in milliseconds
      */
     static native void performOnMainThreadAfterDelay(Runnable r, long delay);
+
+    /**
+     * Schedules a {@code Runnable} execution on the Appkit thread and waits for completion.
+     */
+    public static native void performOnMainThreadAndWait(Runnable r);
 
 // DnD support
 
@@ -782,9 +982,9 @@ public final class LWCToolkit extends LWToolkit {
     }
 
     @Override
-    protected PlatformDropTarget createDropTarget(DropTarget dropTarget,
-                                                  Component component,
-                                                  LWComponentPeer<?, ?> peer) {
+    public PlatformDropTarget createDropTarget(DropTarget dropTarget,
+                                               Component component,
+                                               LWComponentPeerAPI peer) {
         return new CDropTarget(dropTarget, component, peer);
     }
 
@@ -801,23 +1001,6 @@ public final class LWCToolkit extends LWToolkit {
         }
 
         return locale;
-    }
-
-    public static boolean isLocaleUSInternationalPC(Locale locale) {
-        return (locale != null ?
-            locale.toString().equals("_US_UserDefined_15000") : false);
-    }
-
-    public static boolean isCharModifierKeyInUSInternationalPC(char ch) {
-        // 5 characters: APOSTROPHE, QUOTATION MARK, ACCENT GRAVE, SMALL TILDE,
-        // CIRCUMFLEX ACCENT
-        final char[] modifierKeys = {'\'', '"', '`', '\u02DC', '\u02C6'};
-        for (char modKey : modifierKeys) {
-            if (modKey == ch) {
-                return true;
-            }
-        }
-        return false;
     }
 
     @Override
@@ -894,7 +1077,7 @@ public final class LWCToolkit extends LWToolkit {
     static native long createAWTRunLoopMediator();
     /**
      * Method to run a nested run-loop. The nested loop is spinned in the javaRunLoop mode, so selectors sent
-     * by [JNFRunLoop performOnMainThreadWaiting] are processed.
+     * by [ThreadUtilities performOnMainThreadWaiting] are processed.
      * @param mediator a native pointer to the mediator object created by createAWTRunLoopMediator
      * @param processEvents if true - dispatches event while in the nested loop. Used in DnD.
      *                      Additional attention is needed when using this feature as we short-circuit normal event
@@ -904,9 +1087,25 @@ public final class LWCToolkit extends LWToolkit {
      *                      if false - all events come after exit form the nested loop
      */
     static void doAWTRunLoop(long mediator, boolean processEvents) {
-        doAWTRunLoopImpl(mediator, processEvents, inAWT);
+        doAWTRunLoop(mediator, processEvents, 0.0);
     }
-    private static native void doAWTRunLoopImpl(long mediator, boolean processEvents, boolean inAWT);
+
+    /**
+     * Starts run-loop with the provided timeout. Use (<= 0.0) for the infinite value.
+     */
+    static boolean doAWTRunLoop(long mediator, boolean processEvents, double timeoutSeconds) {
+        if (log.isLoggable(PlatformLogger.Level.FINE)) {
+            log.fine("doAWTRunLoop: enter: mediator: " + mediator + " processEvents: "+ processEvents + " timeoutSeconds: " + timeoutSeconds);
+        }
+        try {
+            return doAWTRunLoopImpl(mediator, processEvents, inAWT, timeoutSeconds);
+        } finally {
+            if (log.isLoggable(PlatformLogger.Level.FINE)) {
+                log.fine("doAWTRunLoop: exit:  mediator: " + mediator + " processEvents: "+ processEvents + " timeoutSeconds: " + timeoutSeconds);
+            }
+        }
+    }
+    private static native boolean doAWTRunLoopImpl(long mediator, boolean processEvents, boolean inAWT, double timeoutSeconds);
     static native void stopAWTRunLoop(long mediator);
 
     private native boolean nativeSyncQueue(long timeout);
@@ -1003,7 +1202,7 @@ public final class LWCToolkit extends LWToolkit {
     }
 
     @Override
-    protected PlatformWindow getPlatformWindowUnderMouse() {
+    public PlatformWindow getPlatformWindowUnderMouse() {
         return CPlatformWindow.nativeGetTopmostPlatformWindowUnderMouse();
     }
 
@@ -1013,6 +1212,23 @@ public final class LWCToolkit extends LWToolkit {
             UIManager.put("MenuBarUI", "com.apple.laf.AquaMenuBarUI");
         } else {
             UIManager.put("MenuBarUI", null);
+        }
+    }
+
+    @Override
+    public boolean needUpdateWindowAfterPaint() {
+        return MacOSFlags.isMetalEnabled() && !MacOSFlags.isMetalDisplaySyncEnabled();
+    }
+
+    @Override
+    public void flushOnscreenGraphics(Component context) {
+        RenderQueue rq = CGraphicsEnvironment.usingMetalPipeline() ?
+                MTLRenderQueue.getInstance() : OGLRenderQueue.getInstance();
+        rq.lock();
+        try {
+            rq.flushNow();
+        } finally {
+            rq.unlock();
         }
     }
 }

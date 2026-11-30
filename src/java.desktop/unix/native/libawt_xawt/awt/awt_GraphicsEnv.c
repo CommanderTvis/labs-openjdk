@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 1997, 2024, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 1997, 2025, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -37,6 +37,8 @@
 #include <sun_awt_X11GraphicsConfig.h>
 #include <X11/extensions/Xdbe.h>
 #include <X11/XKBlib.h>
+#include <X11/Xlib.h>
+#include <X11/Xresource.h>
 #ifndef NO_XRANDR
 #include <X11/extensions/Xrandr.h>
 #endif
@@ -654,6 +656,178 @@ static void resetNativeData(int screen) {
     x11Screens[screen].numConfigs = 0;
 }
 
+typedef void wl_proxy;
+typedef void wl_interface;
+typedef void wl_display;
+typedef void wl_registry;
+typedef void wl_output;
+
+struct wl_registry_listener {
+    void (*global)(void* data, wl_registry* wl_registry, uint name, const char* iface, uint ver);
+    void (*global_remove)(void* data, wl_registry* wl_registry, uint name);
+};
+
+struct wl_output_listener {
+    void (*geometry)(void *data,
+                     wl_output *wl_output,
+                     int32_t x,
+                     int32_t y,
+                     int32_t physical_width,
+                     int32_t physical_height,
+                     int32_t subpixel,
+                     const char *make,
+                     const char *model,
+                     int32_t transform);
+    void (*mode)(void *data,
+                 wl_output *wl_output,
+                 uint32_t flags,
+                 int32_t width,
+                 int32_t height,
+                 int32_t refresh);
+    void (*done)(void *data,
+                 wl_output *wl_output);
+    void (*scale)(void *data,
+                  wl_output *wl_output,
+                  int32_t factor);
+};
+
+static wl_display* (*wl_display_connect)(const char *name);
+static wl_proxy* (*wl_proxy_marshal_constructor)(wl_proxy *proxy,
+                                                 uint32_t opcode,
+                                                 const wl_interface *interface, ...);
+static wl_proxy* (*wl_proxy_marshal_constructor_versioned)(wl_proxy *proxy,
+                                                           uint32_t opcode,
+                                                           const wl_interface *interface,
+                                                           uint32_t version,
+                                                           ...);
+static int (*wl_proxy_add_listener)(wl_proxy *proxy, void (**implementation)(void), void *data);
+static int (*wl_display_roundtrip)(wl_display *display);
+static void (*wl_display_disconnect)(wl_display *display);
+
+static wl_interface* wl_registry_interface;
+static wl_interface* wl_output_interface;
+
+static void* wlLibHandle = NULL;
+#define LOAD_WAYLAND_SYMBOL(NAME) NAME = dlsym(wlLibHandle, #NAME); if (!(NAME)) goto cleanup
+
+static void wlInit() {
+    wlLibHandle = dlopen("libwayland-client.so.0", RTLD_LAZY | RTLD_LOCAL);
+    if (!wlLibHandle) return;
+
+    LOAD_WAYLAND_SYMBOL(wl_display_connect);
+    LOAD_WAYLAND_SYMBOL(wl_proxy_marshal_constructor);
+    LOAD_WAYLAND_SYMBOL(wl_proxy_marshal_constructor_versioned);
+    LOAD_WAYLAND_SYMBOL(wl_proxy_add_listener);
+    LOAD_WAYLAND_SYMBOL(wl_display_roundtrip);
+    LOAD_WAYLAND_SYMBOL(wl_display_disconnect);
+
+    LOAD_WAYLAND_SYMBOL(wl_registry_interface);
+    LOAD_WAYLAND_SYMBOL(wl_output_interface);
+
+    return;
+    cleanup:
+    dlclose(wlLibHandle);
+    wlLibHandle = NULL;
+}
+
+static int32_t* waylandMonitorScales = NULL;
+struct UpdateWaylandMonitorsData {
+    int32_t currentWaylandMonitor, currentWaylandScale, xinScreens;
+    XineramaScreenInfo *xinInfo;
+    int32_t* waylandMonitorScales;
+};
+
+static void wlOutputGeometry(void *data,
+                             wl_output *wl_output,
+                             int32_t x,
+                             int32_t y,
+                             int32_t physical_width,
+                             int32_t physical_height,
+                             int32_t subpixel,
+                             const char *make,
+                             const char *model,
+                             int32_t transform) {
+    struct UpdateWaylandMonitorsData* monData = (struct UpdateWaylandMonitorsData*) data;
+    // Match Wayland and Xinerama monitors by coordinates
+    for (int i = 0; i < monData->xinScreens; i++) {
+        if (monData->xinInfo[i].x_org == x && monData->xinInfo[i].y_org == y) {
+            monData->currentWaylandMonitor = monData->xinInfo[i].screen_number;
+            return;
+        }
+    }
+    monData->currentWaylandMonitor = -1;
+}
+static void wlOutputMode(void *data,
+                         wl_output *wl_output,
+                         uint32_t flags,
+                         int32_t width,
+                         int32_t height,
+                         int32_t refresh) {}
+static void wlOutputDone(void *data,
+                         wl_output *wl_output) {
+    struct UpdateWaylandMonitorsData* monData = (struct UpdateWaylandMonitorsData*) data;
+    if (monData->currentWaylandMonitor != -1) {
+        monData->waylandMonitorScales[monData->currentWaylandMonitor] = monData->currentWaylandScale;
+    }
+}
+static void wlOutputScale(void *data,
+                          wl_output *wl_output,
+                          int32_t factor) {
+    struct UpdateWaylandMonitorsData* monData = (struct UpdateWaylandMonitorsData*) data;
+    monData->currentWaylandScale = factor;
+}
+static struct wl_output_listener wlOutputListener = {&wlOutputGeometry, &wlOutputMode, &wlOutputDone, &wlOutputScale};
+
+static void wlGlobal(void* data,
+                     wl_registry* registry,
+                     uint32_t name,
+                     const char *interface,
+                     uint32_t version) {
+    const uint32_t ver = 2; // Output protocol version
+    if (strcmp(interface, "wl_output") == 0 && version >= ver) {
+        wl_output* output = wl_proxy_marshal_constructor_versioned(registry, 0, wl_output_interface, ver, name, "wl_output", ver, NULL); // wl_registry_bind
+        wl_proxy_add_listener(output, (void (**)(void)) &wlOutputListener, data); // wl_output_add_listener
+    }
+}
+static void wlGlobalRemove(void* data,
+                           wl_registry* registry,
+                           uint32_t name) {}
+static struct wl_registry_listener wlRegistryListener = {&wlGlobal, &wlGlobalRemove};
+
+/*
+ * Class:     sun_awt_X11GraphicsEnvironment
+ * Method:    updateWaylandMonitorScaling
+ * Signature: ()V
+ */
+JNIEXPORT void JNICALL
+Java_sun_awt_X11GraphicsEnvironment_updateWaylandMonitorScaling(JNIEnv *env, jclass clazz) {
+    if (!usingXinerama || !wlLibHandle) return;
+
+    struct UpdateWaylandMonitorsData monData;
+    monData.currentWaylandMonitor = -1;
+    monData.currentWaylandScale = 1;
+    monData.waylandMonitorScales = NULL;
+    if (!isMonitorFramebufferScalingEnabled()) {
+        monData.xinInfo = (*XineramaQueryScreens)(awt_display, &monData.xinScreens);
+        if (monData.xinInfo == NULL) return;
+        wl_display* display = wl_display_connect(NULL);
+        if (display == NULL) return;
+        monData.waylandMonitorScales = calloc(monData.xinScreens, sizeof(int32_t));
+
+        wl_registry* registry = wl_proxy_marshal_constructor(display, 1, wl_registry_interface, NULL); // wl_display_get_registry
+        wl_proxy_add_listener(registry, (void (**)(void)) &wlRegistryListener, &monData); // wl_registry_add_listener
+        wl_display_roundtrip(display); // Get globals (wl_outputs)
+        wl_display_roundtrip(display); // Get outputs info
+
+        wl_display_disconnect(display);
+        XFree(monData.xinInfo);
+    }
+
+    int32_t* oldScales = waylandMonitorScales;
+    waylandMonitorScales = monData.waylandMonitorScales;
+    free(oldScales);
+}
+
 /*
  * Class:     sun_awt_X11GraphicsEnvironment
  * Method:    initDevices
@@ -762,6 +936,9 @@ awt_init_Display(JNIEnv *env, jobject this)
         ptr_to_jlong(awt_display));
     JNU_CHECK_EXCEPTION_RETURN(env, NULL);
 
+    // Init Wayland if available, it's used to retrieve per-monitor scaling
+    wlInit();
+
     /* set awt_numScreens, and whether or not we're using Xinerama */
     xineramaInit();
     return dpy;
@@ -793,6 +970,7 @@ AwtGraphicsConfigDataPtr
 getDefaultConfig(int screen) {
     // NB: should be invoked only while holding the AWT lock
     DASSERT(screen >= 0 && screen < awt_numScreens);
+    if (screen < 0 || screen >= awt_numScreens) return NULL;
     ensureConfigsInited(NULL, screen);
     return x11Screens[screen].defaultConfig;
 }
@@ -816,12 +994,12 @@ Java_sun_awt_X11GraphicsEnvironment_initDisplay(JNIEnv *env, jobject this,
  * Signature: ()Z
  */
 JNIEXPORT jboolean JNICALL
-Java_sun_awt_X11GraphicsEnvironment_initGLX(JNIEnv *env, jclass x11ge)
+Java_sun_awt_X11GraphicsEnvironment_initGLX(JNIEnv *env, jclass x11ge, jboolean glxRecommended)
 {
     jboolean glxAvailable;
 
     AWT_LOCK();
-    glxAvailable = GLXGC_IsGLXAvailable();
+    glxAvailable = GLXGC_IsGLXAvailable(glxRecommended);
     AWT_UNLOCK();
 
     return glxAvailable;
@@ -900,18 +1078,18 @@ void TryInitMITShm(JNIEnv *env, jint *shmExt, jint *shmPixmaps) {
                                IPC_CREAT|mitShmPermissionMask);
         if (shminfo.shmid < 0) {
             AWT_UNLOCK();
-            J2dRlsTraceLn1(J2D_TRACE_ERROR,
-                           "TryInitMITShm: shmget has failed: %s",
-                           strerror(errno));
+            J2dRlsTraceLn(J2D_TRACE_ERROR,
+                          "TryInitMITShm: shmget has failed: %s",
+                          strerror(errno));
             return;
         }
         shminfo.shmaddr = (char *) shmat(shminfo.shmid, 0, 0);
         if (shminfo.shmaddr == ((char *) -1)) {
             shmctl(shminfo.shmid, IPC_RMID, 0);
             AWT_UNLOCK();
-            J2dRlsTraceLn1(J2D_TRACE_ERROR,
-                           "TryInitMITShm: shmat has failed: %s",
-                           strerror(errno));
+            J2dRlsTraceLn(J2D_TRACE_ERROR,
+                          "TryInitMITShm: shmat has failed: %s",
+                          strerror(errno));
             return;
         }
         shminfo.readOnly = True;
@@ -1544,8 +1722,8 @@ static XRRSetCrtcConfigType              awt_XRRSetCrtcConfig;
     do { \
         awt_##f = (f##Type)dlsym(pLibRandR, #f); \
         if (awt_##f == NULL) { \
-            J2dRlsTraceLn1(J2D_TRACE_ERROR, \
-                           "X11GD_InitXrandrFuncs: Could not load %s", #f); \
+            J2dRlsTraceLn(J2D_TRACE_ERROR, \
+                          "X11GD_InitXrandrFuncs: Could not load %s", #f); \
             dlclose(pLibRandR); \
             return JNI_FALSE; \
         } \
@@ -1583,9 +1761,9 @@ X11GD_InitXrandrFuncs(JNIEnv *env)
          * a fake one provided by RANDR itself. See Java bug 6636469 for info.
          */
         if (!(rr_maj_ver > 1 || (rr_maj_ver == 1 && rr_min_ver >= 2))) {
-            J2dRlsTraceLn2(J2D_TRACE_INFO, "X11GD_InitXrandrFuncs: Can't use Xrandr. "
-                           "Xinerama is active and Xrandr version is %d.%d",
-                           rr_maj_ver, rr_min_ver);
+            J2dRlsTraceLn(J2D_TRACE_INFO, "X11GD_InitXrandrFuncs: Can't use Xrandr. "
+                          "Xinerama is active and Xrandr version is %d.%d",
+                          rr_maj_ver, rr_min_ver);
             dlclose(pLibRandR);
             return JNI_FALSE;
         }
@@ -2062,7 +2240,49 @@ Java_sun_awt_X11GraphicsDevice_getCurrentDisplayMode
 
     AWT_LOCK();
 
-    if (screen < ScreenCount(awt_display)) {
+    if (usingXinerama && XScreenCount(awt_display) > 0) {
+        XRRScreenResources *res = awt_XRRGetScreenResources(awt_display,
+                                                    RootWindow(awt_display, 0));
+        if (res) {
+            if (res->noutput > screen) {
+                XRROutputInfo *output_info = awt_XRRGetOutputInfo(awt_display,
+                                                     res, res->outputs[screen]);
+                if (output_info) {
+                    if (output_info->crtc) {
+                        XRRCrtcInfo *crtc_info =
+                                    awt_XRRGetCrtcInfo (awt_display, res,
+                                                        output_info->crtc);
+                        if (crtc_info) {
+                            if (crtc_info->mode) {
+                                int i;
+                                for (i = 0; i < res->nmode; i++) {
+                                    XRRModeInfo *mode = &res->modes[i];
+                                    if (mode->id == crtc_info->mode) {
+                                        float rate = 0;
+                                        if (mode->hTotal && mode->vTotal) {
+                                             rate = ((float)mode->dotClock /
+                                                    ((float)mode->hTotal *
+                                                    (float)mode->vTotal));
+                                        }
+                                        displayMode = X11GD_CreateDisplayMode(
+                                                           env,
+                                                           mode->width,
+                                                           mode->height,
+                                                           BIT_DEPTH_MULTI,
+                                                           (int)(rate +.2));
+                                        break;
+                                    }
+                                }
+                            }
+                            awt_XRRFreeCrtcInfo(crtc_info);
+                        }
+                    }
+                    awt_XRRFreeOutputInfo(output_info);
+                }
+            }
+            awt_XRRFreeScreenResources(res);
+        }
+    } else {
 
         config = awt_XRRGetScreenInfo(awt_display,
                                       RootWindow(awt_display, screen));
@@ -2117,8 +2337,45 @@ Java_sun_awt_X11GraphicsDevice_enumDisplayModes
         return;
     }
 
-    if (XScreenCount(awt_display) > 0) {
-
+    if (usingXinerama && XScreenCount(awt_display) > 0) {
+        XRRScreenResources *res = awt_XRRGetScreenResources(awt_display,
+                                                    RootWindow(awt_display, 0));
+        if (res) {
+           if (res->noutput > screen) {
+                XRROutputInfo *output_info = awt_XRRGetOutputInfo(awt_display,
+                                                     res, res->outputs[screen]);
+                if (output_info) {
+                    int i;
+                    for (i = 0; i < output_info->nmode; i++) {
+                        RRMode m = output_info->modes[i];
+                        int j;
+                        XRRModeInfo *mode;
+                        for (j = 0; j < res->nmode; j++) {
+                            mode = &res->modes[j];
+                            if (mode->id == m) {
+                                 float rate = 0;
+                                 if (mode->hTotal && mode->vTotal) {
+                                     rate = ((float)mode->dotClock /
+                                                   ((float)mode->hTotal *
+                                                          (float)mode->vTotal));
+                                 }
+                                 X11GD_AddDisplayMode(env, arrayList,
+                                        mode->width, mode->height,
+                                              BIT_DEPTH_MULTI, (int)(rate +.2));
+                                 if ((*env)->ExceptionCheck(env)) {
+                                     goto ret0;
+                                 }
+                                 break;
+                            }
+                        }
+                    }
+ret0:
+                    awt_XRRFreeOutputInfo(output_info);
+                }
+            }
+            awt_XRRFreeScreenResources(res);
+        }
+    } else {
         XRRScreenConfiguration *config;
 
         config = awt_XRRGetScreenInfo(awt_display,
@@ -2285,14 +2542,108 @@ Java_sun_awt_X11GraphicsDevice_exitFullScreenExclusive
  * End DisplayMode/FullScreen support
  */
 
+static char *get_output_screen_name(JNIEnv *env, int screen) {
+#ifdef NO_XRANDR
+    return NULL;
+#else
+    if (!awt_XRRGetScreenResources || !awt_XRRGetOutputInfo) {
+        return NULL;
+    }
+    char *name = NULL;
+    AWT_LOCK();
+    int scr = 0, out = 0;
+    if (usingXinerama && XScreenCount(awt_display) > 0) {
+        out = screen;
+    } else {
+        scr = screen;
+    }
+
+    XRRScreenResources *res = awt_XRRGetScreenResources(awt_display,
+                                                  RootWindow(awt_display, scr));
+    if (res) {
+       if (res->noutput > out) {
+            XRROutputInfo *output_info = awt_XRRGetOutputInfo(awt_display,
+                                                        res, res->outputs[out]);
+            if (output_info) {
+                if (output_info->name) {
+                    name = strdup(output_info->name);
+                }
+                awt_XRRFreeOutputInfo(output_info);
+            }
+        }
+        awt_XRRFreeScreenResources(res);
+    }
+    AWT_UNLOCK();
+    return name;
+#endif /* NO_XRANDR */
+}
+
 /*
  * Class:     sun_awt_X11GraphicsDevice
  * Method:    getNativeScaleFactor
- * Signature: (I)D
+ * Signature: (ID)D
  */
 JNIEXPORT jdouble JNICALL
 Java_sun_awt_X11GraphicsDevice_getNativeScaleFactor
-    (JNIEnv *env, jobject this, jint screen) {
+    (JNIEnv *env, jobject this, jint screen, jdouble defValue) {
+    int32_t* wls = waylandMonitorScales;
+    if (wls != NULL && wls[screen] != 0) {
+        return (double) wls[screen];
+    }
 
-    return getNativeScaleFactor();
+    // in case of Xinerama individual screen scales are not supported
+    char *name = get_output_screen_name(env, usingXinerama ? 0 : screen);
+    double scale = getNativeScaleFactor(name, defValue);
+    if (name) {
+        free(name);
+    }
+    return scale;
+}
+
+/*
+ * Class:     sun_awt_X11GraphicsDevice
+ * Method:    getGdkScale
+ * Signature: (Ljava/lang/String;D)D
+ */
+JNIEXPORT jdouble JNICALL
+Java_sun_awt_X11GraphicsDevice_getGdkScale
+    (JNIEnv *env, jobject this, jstring envVarName, jdouble defValue)
+{
+    const char* name = (*env)->GetStringUTFChars(env, envVarName, 0);
+    double value = getScaleEnvVar(name, defValue);
+    (*env)->ReleaseStringUTFChars(env, envVarName, name);
+    return value;
+}
+
+/*
+ * Class:     sun_awt_X11GraphicsDevice
+ * Method:    getXrmXftDpi
+ * Signature: (I)I
+ */
+JNIEXPORT jint JNICALL
+Java_sun_awt_X11GraphicsDevice_getXrmXftDpi
+    (JNIEnv *env, jobject this, jint defValue)
+{
+    int dpi = defValue;
+#ifndef HEADLESS
+    // Ubuntu 18.04 introduced a new settings for a scale factor: Settings > Devices > Displays > Scale.
+    // It is propagated to Xresource (and is read fine with 'xrdb' util) but is not propagated to GSettings
+    // (gtk3 doesn't see it in 'gtk-xft-dpi'). So, retrieve "Xft.dpi" from Xresource via X11 API call.
+    Display *display = XOpenDisplay(NULL); // need to open new display to get up-to-date XResource value
+    if (display) {
+        char *resource_manager = XResourceManagerString(display);
+        if (resource_manager) {
+            XrmDatabase db = XrmGetStringDatabase(resource_manager);
+            if (db) {
+                XrmValue value;
+                char *type;
+                if (XrmGetResource(db, "Xft.dpi", "Xft.dpi", &type, &value)) {
+                    dpi = atoi(value.addr);
+                }
+            }
+        }
+        XCloseDisplay(display);
+    }
+#endif
+    return dpi;
 }

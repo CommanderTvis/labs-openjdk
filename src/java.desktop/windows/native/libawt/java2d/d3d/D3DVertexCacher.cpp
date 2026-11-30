@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2007, 2023, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2007, 2025, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -477,7 +477,7 @@ HRESULT D3DVertexCacher::FillParallelogram(float fx11, float fy11,
                                            float dx12, float dy12)
 {
     HRESULT res;
-    if (SUCCEEDED(res = EnsureCapacity(D3DPT_TRIANGLELIST, 2*3))) {
+    if (pCtx != NULL && SUCCEEDED(res = EnsureCapacity(D3DPT_TRIANGLELIST, 2*3))) {
         // correct texel to pixel mapping; see D3DContext::SetTransform()
         // for non-id tx case
         if (pCtx->IsIdentityTx()) {
@@ -646,7 +646,7 @@ D3DVertexCacher::DrawTexture(float x1, float y1, float x2, float y2,
                              float u1, float v1, float u2, float v2)
 {
     HRESULT res;
-    if (SUCCEEDED(res = EnsureCapacity(D3DPT_TRIANGLELIST, 2*3))) {
+    if (pCtx != NULL && SUCCEEDED(res = EnsureCapacity(D3DPT_TRIANGLELIST, 2*3))) {
         // correct texel to pixel mapping; see D3DContext::SetTransform()
         // for non-id tx case
         if (pCtx->IsIdentityTx()) {
@@ -672,7 +672,7 @@ D3DVertexCacher::DrawTexture(float  x1, float  y1, float  x2, float  y2,
                              float u21, float v21, float u22, float v22)
 {
     HRESULT res;
-    if (SUCCEEDED(res = EnsureCapacity(D3DPT_TRIANGLELIST, 2*3))) {
+    if (pCtx != NULL && SUCCEEDED(res = EnsureCapacity(D3DPT_TRIANGLELIST, 2*3))) {
         // correct texel to pixel mapping; see D3DContext::SetTransform()
         // for non-id tx case
         if (pCtx->IsIdentityTx()) {
@@ -696,13 +696,13 @@ D3DVertexCacher::DrawTexture(float  x1, float  y1, float  x2, float  y2,
 
 HRESULT D3DVertexCacher::Render(int actionType)
 {
-    J2DLVERTEX *lpVert;
+    J2DLVERTEX *lpVert = NULL;
     HRESULT res;
     DWORD dwLockFlags;
     UINT pendingVertices = firstUnusedVertex - firstPendingVertex;
 
     // nothing to render
-    if (pendingVertices == 0) {
+    if (pendingVertices == 0 || lpD3DVertexBuffer == NULL || lpD3DDevice == NULL) {
         if (actionType == RESET_ACTION) {
             firstPendingBatch = 0;
             firstPendingVertex = 0;
@@ -724,7 +724,7 @@ HRESULT D3DVertexCacher::Render(int actionType)
     if (SUCCEEDED(res =
         lpD3DVertexBuffer->Lock((UINT)firstPendingVertex*sizeof(J2DLVERTEX),
                                 (UINT)pendingVertices*sizeof(J2DLVERTEX),
-                                (void**)&lpVert, dwLockFlags)))
+                                (void**)&lpVert, dwLockFlags)) && lpVert != NULL)
     {
         // copy only new vertices
         memcpy((void *)lpVert,
@@ -733,11 +733,11 @@ HRESULT D3DVertexCacher::Render(int actionType)
         res = lpD3DVertexBuffer->Unlock();
         UINT currentVertex = firstPendingVertex;
         UINT batchSize;
-        J2dTraceLn2(J2D_TRACE_VERBOSE,
-                    "D3DVC::Render Starting flushing of %d vertices "\
-                    "in %d batches",
-                    pendingVertices,
-                    (currentBatch - firstPendingBatch + 1));
+        J2dTraceLn(J2D_TRACE_VERBOSE,
+                   "D3DVC::Render Starting flushing of %d vertices "\
+                   "in %d batches",
+                   pendingVertices,
+                   (currentBatch - firstPendingBatch + 1));
 
 
         for (UINT b = firstPendingBatch; b <= currentBatch; b++) {
@@ -785,20 +785,20 @@ HRESULT D3DVertexCacher::EnsureCapacity(D3DPRIMITIVETYPE newPType, UINT vNum)
         // if we can't fit new vertices in the vertex buffer,
         // render whatever we have in the buffer and start
         // from the beginning of the vertex buffer
-        J2dTraceLn2(J2D_TRACE_VERBOSE,
-                    "D3DVC::EnsureCapacity exceeded capacity. "\
-                    "current v: %d, requested vertices: %d\n",
-                    firstUnusedVertex, vNum);
+        J2dTraceLn(J2D_TRACE_VERBOSE,
+                   "D3DVC::EnsureCapacity exceeded capacity. "\
+                   "current v: %d, requested vertices: %d\n",
+                   firstUnusedVertex, vNum);
         if (FAILED(res = Render(RESET_ACTION))) {
             return res;
         }
     }
 
-    J2dTraceLn5(J2D_TRACE_VERBOSE,
-                "D3DVC::EnsureCapacity current batch: %d "\
-                " batch.type=%d newType=%d vNum=%d firstUnusedV=%d",
-                currentBatch, batches[currentBatch].pType, newPType, vNum,
-                firstUnusedVertex);
+    J2dTraceLn(J2D_TRACE_VERBOSE,
+               "D3DVC::EnsureCapacity current batch: %d "\
+               " batch.type=%d newType=%d vNum=%d firstUnusedV=%d",
+               currentBatch, batches[currentBatch].pType, newPType, vNum,
+               firstUnusedVertex);
     // there should not be multiple linestrips in a batch,
     // or they will be counted as a single line strip
     if (batches[currentBatch].pType != newPType ||

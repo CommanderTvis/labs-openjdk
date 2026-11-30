@@ -167,15 +167,15 @@ public final class WindowsFlags {
 
     private static void initJavaFlags() {
         magPresent = getBooleanProp(
-                "javax.accessibility.screen_magnifier_present", false);
+            "javax.accessibility.screen_magnifier_present", false);
         boolean ddEnabled =
-                !getBooleanProp("sun.java2d.noddraw", magPresent);
+            !getBooleanProp("sun.java2d.noddraw", magPresent);
         boolean ddOffscreenEnabled =
-                getBooleanProp("sun.java2d.ddoffscreen", ddEnabled);
+            getBooleanProp("sun.java2d.ddoffscreen", ddEnabled);
         d3dEnabled = getBooleanProp("sun.java2d.d3d",
-                ddEnabled && ddOffscreenEnabled);
+            false);
         d3dOnScreenEnabled =
-                getBooleanProp("sun.java2d.d3d.onscreen", d3dEnabled);
+            getBooleanProp("sun.java2d.d3d.onscreen", d3dEnabled);
         oglEnabled = getBooleanProp("sun.java2d.opengl", false);
         if (oglEnabled) {
             oglVerbose = isBooleanPropTrueVerbose("sun.java2d.opengl");
@@ -195,7 +195,7 @@ public final class WindowsFlags {
         if (d3dSet) {
             d3dVerbose = isBooleanPropTrueVerbose("sun.java2d.d3d");
         }
-        String dpiOverride = System.getProperty("sun.java2d.dpiaware");
+        String dpiOverride = System.getProperty("sun.java2d.dpiaware", "true");
         if (dpiOverride != null) {
             setHighDPIAware = dpiOverride.equalsIgnoreCase("true");
         } else {
@@ -204,6 +204,16 @@ public final class WindowsFlags {
             setHighDPIAware =
                 sunLauncherProperty.equalsIgnoreCase("SUN_STANDARD");
         }
+        /*
+        // Output info based on some non-default flags:
+        if (offscreenSharingEnabled) {
+            System.out.println(
+                "Warning: offscreenSharing has been enabled. " +
+                "The use of this capability will change in future " +
+                "releases and applications that depend on it " +
+                "may not work correctly");
+        }
+        */
         /*
         System.out.println("WindowsFlags (Java):");
         System.out.println("  ddEnabled: " + ddEnabled + "\n" +

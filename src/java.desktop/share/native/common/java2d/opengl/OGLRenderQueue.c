@@ -73,8 +73,8 @@ Java_sun_java2d_opengl_OGLRenderQueue_flushBuffer
     jboolean sync = JNI_FALSE;
     unsigned char *b, *end;
 
-    J2dTraceLn1(J2D_TRACE_INFO,
-                "OGLRenderQueue_flushBuffer: limit=%d", limit);
+    J2dTraceLn(J2D_TRACE_INFO,
+               "OGLRenderQueue_flushBuffer: limit=%d", limit);
 
     b = (unsigned char *)jlong_to_ptr(buf);
     if (b == NULL) {
@@ -83,15 +83,17 @@ Java_sun_java2d_opengl_OGLRenderQueue_flushBuffer
         return;
     }
 
+    if (limit == 0) return;
+
     INIT_PREVIOUS_OP();
     end = b + limit;
 
     while (b < end) {
         jint opcode = NEXT_INT(b);
 
-        J2dTraceLn2(J2D_TRACE_VERBOSE,
-                    "OGLRenderQueue_flushBuffer: opcode=%d, rem=%d",
-                    opcode, (end-b));
+        J2dTraceLn(J2D_TRACE_VERBOSE,
+                   "OGLRenderQueue_flushBuffer: opcode=%d, rem=%d",
+                   opcode, (end-b));
 
         switch (opcode) {
 
@@ -669,8 +671,9 @@ Java_sun_java2d_opengl_OGLRenderQueue_flushBuffer
             break;
 
         default:
-            J2dRlsTraceLn1(J2D_TRACE_ERROR,
-                "OGLRenderQueue_flushBuffer: invalid opcode=%d", opcode);
+            J2dRlsTraceLn(J2D_TRACE_ERROR,
+                          "OGLRenderQueue_flushBuffer: invalid opcode=%d",
+                          opcode);
             if (oglc != NULL) {
                 RESET_PREVIOUS_OP();
             }
@@ -758,8 +761,8 @@ OGLRenderQueue_CheckPreviousOp(jint op)
         return;
     }
 
-    J2dTraceLn1(J2D_TRACE_VERBOSE,
-                "OGLRenderQueue_CheckPreviousOp: new op=%d", op);
+    J2dTraceLn(J2D_TRACE_VERBOSE,
+               "OGLRenderQueue_CheckPreviousOp: new op=%d", op);
 
     switch (previousOp) {
     case GL_TEXTURE_2D:

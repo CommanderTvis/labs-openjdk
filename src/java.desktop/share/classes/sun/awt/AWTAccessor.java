@@ -37,7 +37,6 @@ import java.awt.event.InputEvent;
 import java.awt.event.InvocationEvent;
 import java.awt.event.KeyEvent;
 import java.awt.event.MouseEvent;
-import java.awt.geom.Point2D;
 import java.awt.image.BufferStrategy;
 import java.awt.peer.ComponentPeer;
 
@@ -46,8 +45,10 @@ import java.lang.invoke.MethodHandles;
 import java.lang.reflect.InvocationTargetException;
 
 import java.io.File;
+import java.util.Map;
 import java.util.ResourceBundle;
 import java.util.Vector;
+import java.util.function.BooleanSupplier;
 import javax.accessibility.AccessibleBundle;
 
 import sun.java2d.cmm.Profile;
@@ -323,6 +324,16 @@ public final class AWTAccessor {
          * window currently owns.
          */
         Window[] getOwnedWindows(Window w);
+
+        /* JBR Window counters API */
+        boolean countersEnabled(Window w);
+        void incrementCounter(Window w, String counterName);
+        void addStat(Window w, String statName, double value);
+
+        long getCounter(Window w, String counterName);
+        double getCounterPerSecond(Window w, String counterName);
+
+        void dumpStats(Window w, boolean reset, StringBuilder sb);
     }
 
     /**
@@ -416,7 +427,8 @@ public final class AWTAccessor {
                                            boolean temporary,
                                            boolean focusedWindowChangeAllowed,
                                            long time,
-                                           Cause cause);
+                                           Cause cause,
+                                           boolean highPriorityEvents);
         /**
          * Delivers focus for the lightweight descendant of the heavyweight
          * synchronously.
@@ -526,12 +538,17 @@ public final class AWTAccessor {
         /**
          * Sets the delegate for the EventQueue used by FX/AWT single threaded mode
          */
-        void setFwDispatcher(EventQueue eventQueue, FwDispatcher dispatcher);
+        public void setFwDispatcher(EventQueue eventQueue, FwDispatcher dispatcher);
 
         /**
          * Gets most recent event time in the EventQueue
          */
         long getMostRecentEventTime(EventQueue eventQueue);
+
+        /**
+         * Creates a secondary loop with the provided condition.
+         */
+        SecondaryLoop createSecondaryLoop(EventQueue eventQueue, BooleanSupplier cond);
     }
 
     /*
@@ -595,9 +612,19 @@ public final class AWTAccessor {
      */
     public interface CursorAccessor {
         /**
+         * Returns pData of the Cursor class according to scale or 0 otherwise
+         */
+        long getPData(Cursor cursor, int scale);
+
+        /**
          * Returns pData of the Cursor class
          */
         long getPData(Cursor cursor);
+
+        /**
+         * Sets pData to the Cursor class according to scale
+         */
+        void setPData(Cursor cursor, int scale, long pData);
 
         /**
          * Sets pData to the Cursor class
@@ -695,6 +722,16 @@ public final class AWTAccessor {
          * Gets isProxyActive field for KeyEvent
          */
         boolean isProxyActive(KeyEvent ev);
+
+        /**
+         * Returns the JBR-specific property map
+         */
+        Map<String, Object> getJBRExtraProperties(KeyEvent ev);
+
+        /**
+         * Overwrites the JBR-specific property map
+         */
+        void setJBRExtraProperties(KeyEvent ev, Map<String, Object> properties);
     }
 
     /**
@@ -757,6 +794,7 @@ public final class AWTAccessor {
      */
     public interface ToolkitAccessor {
         void setPlatformResources(ResourceBundle bundle);
+        void setDesktopProperty(Toolkit tk, String prop, Object value);
     }
 
     /*

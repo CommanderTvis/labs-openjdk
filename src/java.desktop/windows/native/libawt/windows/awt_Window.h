@@ -53,6 +53,8 @@ public:
     static jfieldID locationByPlatformID;
     static jfieldID screenID; /* screen number passed over from WindowPeer */
     static jfieldID autoRequestFocusID;
+    static jfieldID customTitleBarHitTestID;
+    static jfieldID customTitleBarHitTestQueryID;
 
     /* sun.awt.windows.WWindowPeer field and method IDs */
     static jfieldID windowTypeID;
@@ -60,6 +62,9 @@ public:
 
     /* java.awt.Window method IDs */
     static jmethodID windowTypeNameMID;
+    static jmethodID internalCustomTitleBarHeightMID;
+
+    static jfieldID sysInsetsID;
 
     AwtWindow();
     virtual ~AwtWindow();
@@ -126,7 +131,9 @@ public:
     virtual void RecalcNonClient();
     virtual void RedrawNonClient();
     virtual int  GetScreenImOn();
-    virtual void CheckIfOnNewScreen(BOOL force);
+    virtual BOOL CheckIfOnNewScreen(BOOL force);
+    virtual BOOL CheckIfOnNewScreenWithDifferentScale();
+    virtual UINT GetCurrentWmSizeType();
     virtual void Grab();
     virtual void Ungrab();
     virtual void Ungrab(BOOL doPost);
@@ -163,6 +170,7 @@ public:
     virtual MsgRouting WmClose();
     virtual MsgRouting WmDestroy();
     virtual MsgRouting WmShowWindow(BOOL show, UINT status);
+    virtual MsgRouting WmEraseBkgnd(HDC hDC, BOOL& didErase);
     virtual MsgRouting WmGetMinMaxInfo(LPMINMAXINFO lpmmi);
     virtual MsgRouting WmMove(int x, int y);
     virtual MsgRouting WmSize(UINT type, int w, int h);
@@ -173,7 +181,7 @@ public:
     virtual MsgRouting WmSettingChange(UINT wFlag, LPCTSTR pszSection);
     virtual MsgRouting WmNcCalcSize(BOOL fCalcValidRects,
                                     LPNCCALCSIZE_PARAMS lpncsp, LRESULT& retVal);
-    virtual MsgRouting WmNcHitTest(UINT x, UINT y, LRESULT& retVal);
+    virtual MsgRouting WmNcHitTest(int x, int y, LRESULT& retVal);
     virtual MsgRouting WmNcMouseDown(WPARAM hitTest, int x, int y, int button);
     virtual MsgRouting WmGetIcon(WPARAM iconType, LRESULT& retVal);
     virtual LRESULT WindowProc(UINT message, WPARAM wParam, LPARAM lParam);
@@ -210,13 +218,15 @@ public:
     void UpdateWindow(JNIEnv* env, jintArray data, int width, int height,
                       HBITMAP hNewBitmap = NULL);
 
+    void ToFront();
+
     INLINE virtual BOOL IsTopLevel() { return TRUE; }
     static AwtWindow * GetGrabbedWindow() { return m_grabbedWindow; }
 
     static void FlashWindowEx(HWND hWnd, UINT count, DWORD timeout, DWORD flags);
 
     // some methods invoked on Toolkit thread
-    static void _ToFront(void *param);
+    static void _ToFront(void *param, BOOL wait);
     static void _ToBack(void *param);
     static void _Grab(void *param);
     static void _Ungrab(void *param);
@@ -238,6 +248,7 @@ public:
     static void _SetFullScreenExclusiveModeState(void* param);
     static void _GetNativeWindowSize(void* param);
     static void _OverrideHandle(void *param);
+    static void _SetRoundedCorners(void* param);
 
     inline static BOOL IsResizing() {
         return sm_resizing;
@@ -271,6 +282,7 @@ private:
     BOOL m_isRetainingHierarchyZOrder; // Is this a window that shouldn't change z-order of any window
                                        // from its hierarchy when shown. Currently applied to instances of
                                        // javax/swing/Popup$HeavyWeightWindow class.
+    BOOL m_isIgnoringMouseEvents; // Make window transparent for mouse events (used for JCEF)
 
     // SetTranslucency() is the setter for the following two fields
     BYTE m_opacity;         // The opacity level. == 0xff by default (when opacity mode is disabled)
@@ -331,6 +343,13 @@ protected:
     };
 
     inline Type GetType() { return m_windowType; }
+
+    // SetWindowPos flags to cause frame edge to be recalculated
+    static const UINT SwpFrameChangeFlags =
+            SWP_FRAMECHANGED | /* causes WM_NCCALCSIZE to be called */
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
+            SWP_NOACTIVATE | SWP_NOCOPYBITS |
+            SWP_NOREPOSITION | SWP_NOSENDCHANGING;
 
 private:
     int m_screenNum;

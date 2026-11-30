@@ -1008,7 +1008,7 @@ static NSObject *sAttributeNamesLOCK = nil;
     point.y += size.height;
 
     // Now make it into Cocoa screen coords.
-    point.y = [[[[self view] window] screen] frame].size.height - point.y;
+    point.y = [[NSScreen screens][0] frame].size.height - point.y;
 
     return [NSValue valueWithPoint:point];
 }
@@ -1386,7 +1386,7 @@ static NSObject *sAttributeNamesLOCK = nil;
                                  "(Ljava/awt/Container;FF)Ljavax/accessibility/Accessible;", nil);
 
     // Make it into java screen coords
-    point.y = [[[[self view] window] screen] frame].size.height - point.y;
+    point.y = [[NSScreen screens][0] frame].size.height - point.y;
 
     jobject jparent = fComponent;
 
@@ -1447,19 +1447,6 @@ static NSObject *sAttributeNamesLOCK = nil;
 }
 
 @end
-
-/*
- * Class:     sun_lwawt_macosx_CAccessibility
- * Method:    focusChanged
- * Signature: ()V
- */
-JNIEXPORT void JNICALL Java_sun_lwawt_macosx_CAccessibility_focusChanged
-(JNIEnv *env, jobject jthis)
-{
-JNI_COCOA_ENTER(env);
-    [ThreadUtilities performOnMainThread:@selector(postFocusChanged:) on:[JavaComponentAccessibility class] withObject:nil waitUntilDone:NO];
-JNI_COCOA_EXIT(env);
-}
 
 /*
  * Class:     sun_lwawt_macosx_CAccessible

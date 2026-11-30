@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019, 2021, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2019, 2025, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -42,7 +42,7 @@ const SurfaceRasterFlags defaultRasterFlags = { JNI_FALSE, JNI_TRUE };
 
 - (void)reset:(id<MTLTexture>)destination
          isAA:(jboolean)isAA
-       isText:(jboolean)isText
+    isGMCText:(jboolean)isGMCText
         isLCD:(jboolean)isLCD;
 
 - (void)updateEncoder:(id<MTLRenderCommandEncoder>)encoder
@@ -50,7 +50,6 @@ const SurfaceRasterFlags defaultRasterFlags = { JNI_FALSE, JNI_TRUE };
         renderOptions:(const RenderOptions *)renderOptions
           forceUpdate:(jboolean)forceUpdate;
 @property (assign) jboolean aa;
-@property (assign) jboolean text;
 @property (assign) jboolean lcd;
 @property (assign) jboolean aaShader;
 @property (retain) MTLPaint* paint;
@@ -64,7 +63,7 @@ const SurfaceRasterFlags defaultRasterFlags = { JNI_FALSE, JNI_TRUE };
     id<MTLTexture> _destination;
 
     jboolean _isAA;
-    jboolean _isText;
+    jboolean _isGMCText;
     jboolean _isLCD;
     jboolean _isAAShader;
 
@@ -90,7 +89,6 @@ const SurfaceRasterFlags defaultRasterFlags = { JNI_FALSE, JNI_TRUE };
     MTLTransform * _transform;
 }
 @synthesize aa = _isAA;
-@synthesize text = _isText;
 @synthesize lcd = _isLCD;
 @synthesize aaShader = _isAAShader;
 @synthesize paint = _paint;
@@ -121,11 +119,11 @@ const SurfaceRasterFlags defaultRasterFlags = { JNI_FALSE, JNI_TRUE };
 
 - (void)reset:(id<MTLTexture>)destination
          isAA:(jboolean)isAA
-       isText:(jboolean)isText
+    isGMCText:(jboolean)isGMCText
         isLCD:(jboolean)isLCD {
     _destination = destination;
     _isAA = isAA;
-    _isText = isText;
+    _isGMCText = isGMCText;
     _isLCD = isLCD;
     // NOTE: probably it's better to invalidate/reset all cached states now
 }
@@ -175,7 +173,7 @@ const SurfaceRasterFlags defaultRasterFlags = { JNI_FALSE, JNI_TRUE };
         && (_isTexture == renderOptions->isTexture && (!renderOptions->isTexture || _interpolationMode == renderOptions->interpolation)) // interpolation is used only in texture mode
         && _isAA == renderOptions->isAA
         && _isAAShader == renderOptions->isAAShader
-        && _isText == renderOptions->isText
+        && _isGMCText == renderOptions->isGMCText
         && _isLCD == renderOptions->isLCD
         && _srcFlags.isOpaque == renderOptions->srcFlags.isOpaque && _srcFlags.isPremultiplied == renderOptions->srcFlags.isPremultiplied)
         return;
@@ -186,7 +184,7 @@ const SurfaceRasterFlags defaultRasterFlags = { JNI_FALSE, JNI_TRUE };
     _interpolationMode = renderOptions->interpolation;
     _isAA = renderOptions->isAA;
     _isAAShader = renderOptions->isAAShader;
-    _isText = renderOptions->isText;
+    _isGMCText = renderOptions->isGMCText;
     _isLCD = renderOptions->isLCD;
     _srcFlags = renderOptions->srcFlags;
 
@@ -345,10 +343,11 @@ const SurfaceRasterFlags defaultRasterFlags = { JNI_FALSE, JNI_TRUE };
 }
 
 - (id<MTLRenderCommandEncoder> _Nonnull) getTextEncoder:(const BMTLSDOps * _Nonnull)dstOps
-                                      isSrcOpaque:(bool)isSrcOpaque
+                                            isSrcOpaque:(bool)isSrcOpaque
+                                        gammaCorrection:(bool)gmc
 {
     RenderOptions roptions = {JNI_TRUE, JNI_FALSE, INTERPOLATION_NEAREST_NEIGHBOR, { isSrcOpaque, JNI_TRUE },
-                              JNI_TRUE, JNI_FALSE, JNI_FALSE};
+                              gmc, JNI_FALSE, JNI_FALSE};
     return [self getEncoder:dstOps->pTexture renderOptions:&roptions];
 }
 
@@ -361,9 +360,9 @@ const SurfaceRasterFlags defaultRasterFlags = { JNI_FALSE, JNI_TRUE };
   jboolean needEnd = JNI_FALSE;
   if (_encoder != nil) {
     if (_destination != dest || renderOptions->isAA != _encoderStates.aa) {
-      J2dTraceLn2(J2D_TRACE_VERBOSE,
-                  "end common encoder because of dest change: %p -> %p",
-                  _destination, dest);
+      J2dTraceLn(J2D_TRACE_VERBOSE,
+                 "end common encoder because of dest change: %p -> %p",
+                 _destination, dest);
       needEnd = JNI_TRUE;
     } else if ((_useStencil == NO) != ([_mtlc.clip isShape] == NO)) {
       // 1. When mode changes RECT -> SHAPE we must recreate encoder with
@@ -374,9 +373,9 @@ const SurfaceRasterFlags defaultRasterFlags = { JNI_FALSE, JNI_TRUE };
       // encoder with disabled stencil test, but [encoder
       // setDepthStencilState:nil] causes crash, so we have to recreate encoder
       // in such case
-      J2dTraceLn2(J2D_TRACE_VERBOSE,
-                  "end common encoder because toggle stencil: %d -> %d",
-                  (int)_useStencil, (int)[_mtlc.clip isShape]);
+      J2dTraceLn(J2D_TRACE_VERBOSE,
+                 "end common encoder because toggle stencil: %d -> %d",
+                 (int)_useStencil, (int)[_mtlc.clip isShape]);
       needEnd = JNI_TRUE;
     }
   }
@@ -426,13 +425,13 @@ const SurfaceRasterFlags defaultRasterFlags = { JNI_FALSE, JNI_TRUE };
         rpd.stencilAttachment.storeAction = MTLStoreActionStore;
     }
 
-    // J2dTraceLn1(J2D_TRACE_VERBOSE, "created render encoder to draw on
+    // J2dTraceLn(J2D_TRACE_VERBOSE, "created render encoder to draw on
     // tex=%p", dest);
     _encoder = [[cbw getCommandBuffer] renderCommandEncoderWithDescriptor:rpd];
 
     [_encoderStates reset:dest
                      isAA:renderOptions->isAA
-                   isText:renderOptions->isText
+                isGMCText:renderOptions->isGMCText
                     isLCD:renderOptions->isLCD];
   }
 

@@ -26,6 +26,7 @@ package java.awt;
 
 import java.awt.event.FocusEvent;
 import java.awt.event.InputEvent;
+import java.awt.event.InvocationEvent;
 import java.awt.event.KeyEvent;
 import java.awt.event.WindowEvent;
 
@@ -113,10 +114,11 @@ public abstract class KeyboardFocusManager
                                                    boolean temporary,
                                                    boolean focusedWindowChangeAllowed,
                                                    long time,
-                                                   FocusEvent.Cause cause)
+                                                   FocusEvent.Cause cause,
+                                                   boolean highPriorityEvents)
                 {
                     return KeyboardFocusManager.shouldNativelyFocusHeavyweight(
-                        heavyweight, descendant, temporary, focusedWindowChangeAllowed, time, cause);
+                        heavyweight, descendant, temporary, focusedWindowChangeAllowed, time, cause, highPriorityEvents);
                 }
                 public boolean processSynchronousLightweightTransfer(Component heavyweight,
                                                               Component descendant,
@@ -2260,7 +2262,8 @@ public abstract class KeyboardFocusManager
      */
     static int shouldNativelyFocusHeavyweight
         (Component heavyweight, Component descendant, boolean temporary,
-         boolean focusedWindowChangeAllowed, long time, FocusEvent.Cause cause)
+         boolean focusedWindowChangeAllowed, long time, FocusEvent.Cause cause,
+         boolean highPriorityEvents)
     {
         if (log.isLoggable(PlatformLogger.Level.FINE)) {
             if (heavyweight == null) {
@@ -2329,17 +2332,22 @@ public abstract class KeyboardFocusManager
                         new FocusEvent(currentFocusOwner,
                                        FocusEvent.FOCUS_LOST,
                                        temporary, descendant, cause);
-                    // Fix 5028014. Rolled out.
-                    // SunToolkit.postPriorityEvent(currentFocusOwnerEvent);
-                    SunToolkit.postEvent(currentFocusOwner.appContext,
-                                         currentFocusOwnerEvent);
+                    if (highPriorityEvents) {
+                        SunToolkit.postPriorityEvent(currentFocusOwnerEvent);
+                    } else {
+                        SunToolkit.postEvent(currentFocusOwner.appContext,
+                                currentFocusOwnerEvent);
+                    }
                 }
                 FocusEvent newFocusOwnerEvent =
                     new FocusEvent(descendant, FocusEvent.FOCUS_GAINED,
                                    temporary, currentFocusOwner, cause);
-                // Fix 5028014. Rolled out.
-                // SunToolkit.postPriorityEvent(newFocusOwnerEvent);
-                SunToolkit.postEvent(descendant.appContext, newFocusOwnerEvent);
+                if (highPriorityEvents) {
+                    SunToolkit.postPriorityEvent(newFocusOwnerEvent);
+                } else {
+                    SunToolkit.postEvent(descendant.appContext,
+                            newFocusOwnerEvent);
+                }
 
                 if (focusLog.isLoggable(PlatformLogger.Level.FINEST))
                     focusLog.finest("2. SNFH_HANDLED for {0}", String.valueOf(descendant));
@@ -2672,11 +2680,8 @@ public abstract class KeyboardFocusManager
                 if (hwFocusRequest.lightweightRequests.size() > 0) {
                     currentLightweightRequests =
                         hwFocusRequest.lightweightRequests;
-                    EventQueue.invokeLater(new Runnable() {
-                            public void run() {
-                                processCurrentLightweightRequests();
-                            }
-                        });
+                    SunToolkit.postPriorityEvent(new InvocationEvent(source,
+                            KeyboardFocusManager::processCurrentLightweightRequests));
                 }
 
                 // 'opposite' will be fixed by
@@ -2813,6 +2818,8 @@ public abstract class KeyboardFocusManager
                     newFocusOwner = null;
                     return event;
                 }
+
+                newFocusOwner = null;
             }
         }
 

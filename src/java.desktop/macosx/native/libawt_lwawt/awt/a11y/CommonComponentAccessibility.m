@@ -34,7 +34,7 @@
 #import "AWTView.h"
 #import "sun_lwawt_macosx_CAccessible.h"
 #import "sun_lwawt_macosx_CAccessibility.h"
-
+#import "sun_swing_AccessibleAnnouncer.h"
 
 // GET* macros defined in JavaAccessibilityUtilities.h, so they can be shared.
 static jclass sjc_CAccessibility = NULL;
@@ -55,7 +55,7 @@ static jmethodID jm_getChildrenAndRolesRecursive = NULL;
 #define GET_CHILDRENANDROLESRECURSIVE_METHOD_RETURN(ret) \
     GET_CACCESSIBILITY_CLASS_RETURN(ret); \
     GET_STATIC_METHOD_RETURN(jm_getChildrenAndRolesRecursive, sjc_CAccessibility, "getChildrenAndRolesRecursive",\
-                      "(Ljavax/accessibility/Accessible;Ljava/awt/Component;IZI)[Ljava/lang/Object;", ret);
+                      "(Ljavax/accessibility/Accessible;Ljava/awt/Component;IZ)[Ljava/lang/Object;", ret);
 
 static jmethodID sjm_getAccessibleComponent = NULL;
 #define GET_ACCESSIBLECOMPONENT_STATIC_METHOD_RETURN(ret) \
@@ -72,6 +72,9 @@ static jmethodID sjm_getAccessibleIndexInParent = NULL;
 static jclass sjc_CAccessible = NULL;
 #define GET_CACCESSIBLE_CLASS_RETURN(ret) \
     GET_CLASS_RETURN(sjc_CAccessible, "sun/lwawt/macosx/CAccessible", ret);
+
+#define GET_CACCESSIBLE_CLASS() \
+    GET_CLASS(sjc_CAccessible, "sun/lwawt/macosx/CAccessible");
 
 static NSMutableDictionary * _Nullable rolesMap;
 static NSMutableDictionary * _Nullable rowRolesMapForParent;
@@ -421,7 +424,34 @@ static jobject sAccessibilityClass = NULL;
 + (void)postFocusChanged:(id)message
 {
     AWT_ASSERT_APPKIT_THREAD;
-    NSAccessibilityPostNotification([NSApp accessibilityFocusedUIElement], NSAccessibilityFocusedUIElementChangedNotification);
+    id focusedUIElement = [NSApp accessibilityFocusedUIElement];
+    NSAccessibilityPostNotification(focusedUIElement, NSAccessibilityFocusedUIElementChangedNotification);
+
+    if (UAZoomEnabled() && [focusedUIElement isKindOfClass:[CommonComponentAccessibility class]]) {
+        [(CommonComponentAccessibility*)focusedUIElement postZoomChangeFocus];
+    }
+}
+
++ (void)postAnnounceWithCaller:(id)caller andText:(NSString *)text andPriority:(NSNumber *)priority
+{
+    AWT_ASSERT_APPKIT_THREAD;
+
+    NSMutableDictionary<NSAccessibilityNotificationUserInfoKey, id> *dictionary = [NSMutableDictionary<NSAccessibilityNotificationUserInfoKey, id> dictionaryWithCapacity:2];
+    [dictionary setObject:text forKey: NSAccessibilityAnnouncementKey];
+
+    if (sAnnouncePriorities == nil) {
+        initializeAnnouncePriorities();
+    }
+
+    NSNumber *nsPriority = [sAnnouncePriorities objectForKey:priority];
+
+    if (nsPriority == nil) {
+        nsPriority = [sAnnouncePriorities objectForKey:[NSNumber numberWithInt:sun_swing_AccessibleAnnouncer_ANNOUNCE_WITHOUT_INTERRUPTING_CURRENT_OUTPUT]];
+    }
+
+    [dictionary setObject:nsPriority forKey:NSAccessibilityPriorityKey];
+
+    NSAccessibilityPostNotificationWithUserInfo(caller, NSAccessibilityAnnouncementRequestedNotification, dictionary);
 }
 
 + (jobject) getCAccessible:(jobject)jaccessible withEnv:(JNIEnv *)env {
@@ -458,7 +488,7 @@ static jobject sAccessibilityClass = NULL;
     if (recursive) {
         GET_CHILDRENANDROLESRECURSIVE_METHOD_RETURN(nil);
         jchildrenAndRoles = (jobjectArray)(*env)->CallStaticObjectMethod(env, sjc_CAccessibility, jm_getChildrenAndRolesRecursive,
-                      parent->fAccessible, parent->fComponent, whichChildren, allowIgnored, 0);
+                      parent->fAccessible, parent->fComponent, whichChildren, allowIgnored);
         CHECK_EXCEPTION();
     } else {
         GET_CHILDRENANDROLES_METHOD_RETURN(nil);
@@ -1227,7 +1257,109 @@ static jobject sAccessibilityClass = NULL;
     return [self accessiblePerformAction:NSAccessibilityIncrementAction];
 }
 
+- (void)postZoomChangeFocus {
+    AWT_ASSERT_APPKIT_THREAD;
+
+    if (![self isEqual:[NSApp accessibilityFocusedUIElement]] || ![self isLocationOnScreenValid]) return;
+
+    NSRect frame = [self accessibilityFrame];
+
+    if (CGSizeEqualToSize(frame.size, CGSizeZero)) return;
+
+    CommonComponentAccessibility* parent = [self typeSafeParent];
+    if (parent != nil) {
+        NSRect parentFrame = [parent accessibilityFrame];
+        // For scrollable components, the accessibilityFrame's height/width is equal to the full scrollable length.
+        // We want to focus only on the visible part, so limit it to the parent's frame.
+        frame = NSIntersectionRect(frame, parentFrame);
+    }
+
+    // UAZoomChangeFocus needs non flipped coordinates (as in Java).
+    NSRect screenFrame = [[[NSScreen screens] objectAtIndex:0] frame];
+    frame.origin.y = screenFrame.size.height - frame.origin.y - frame.size.height;
+
+    CGRect selectedChildBounds = CGRectNull;
+    NSArray* selectedChildren = [self accessibilitySelectedChildren];
+    if (selectedChildren != nil && selectedChildren.count > 0) {
+        // Use accessibility frame of only the first selected child instead of combined frames of all selected children,
+        // because there may be a lot of selected children and calculating all their accessibility frames
+        // could become a performance issue.
+        CommonComponentAccessibility *child = [selectedChildren objectAtIndex:0];
+        if (child != nil && [child isLocationOnScreenValid]) {
+            NSRect childFrame = [child accessibilityFrame];
+            if (!CGSizeEqualToSize(childFrame.size, CGSizeZero)) {
+                selectedChildBounds = childFrame;
+                selectedChildBounds.origin.y = screenFrame.size.height - selectedChildBounds.origin.y - selectedChildBounds.size.height;
+            }
+        }
+    }
+
+    UAZoomChangeFocus(&frame, !CGRectIsNull(selectedChildBounds) ? &selectedChildBounds : NULL, kUAZoomFocusTypeOther);
+}
+
+// This method checks that getLocationOnScreen won't return null. The accessibilityFrame uses getLocationOnScreen, but
+// it doesn't distinguish between 0;0 location and invalid (null) location. In case of posting UA Zoom focus change,
+// we want to ignore invalid location, but not 0;0 coordinates, so we check it separately.
+// We still need to use accessibilityFrame to get the location and size for Zoom, because components can override
+// accessibilityFrame implementation.
+- (BOOL)isLocationOnScreenValid {
+    JNIEnv *env = [ThreadUtilities getJNIEnv];
+    GET_ACCESSIBLECOMPONENT_STATIC_METHOD_RETURN(FALSE);
+    jobject axComponent = (*env)->CallStaticObjectMethod(env, sjc_CAccessibility, sjm_getAccessibleComponent,
+                                                         fAccessible, fComponent);
+    CHECK_EXCEPTION();
+    DECLARE_STATIC_METHOD_RETURN(jm_getLocationOnScreen, sjc_CAccessibility, "getLocationOnScreen",
+                                 "(Ljavax/accessibility/AccessibleComponent;Ljava/awt/Component;)Ljava/awt/Point;", FALSE);
+    jobject jpoint = (*env)->CallStaticObjectMethod(env, sjc_CAccessibility, jm_getLocationOnScreen,
+                                                    axComponent, fComponent);
+    CHECK_EXCEPTION();
+    (*env)->DeleteLocalRef(env, axComponent);
+    BOOL isLocationValid = jpoint != NULL;
+    (*env)->DeleteLocalRef(env, jpoint);
+    return isLocationValid;
+}
+
 @end
+
+
+static void treeNodeExpandedCollapsedImpl(
+    JNIEnv * const env,
+    const jobject cAccessible,
+    const jlong ccAxJavaPtr,
+    // @selector(postTreeNodeExpanded) or @selector(postTreeNodeCollapsed)
+    const SEL ccAxSelector,
+    // "onProcessedTreeNodeExpandedEvent" or "onProcessedTreeNodeCollapsedEvent"
+    const char* const cAccessibleCompletionUpcallName
+) {
+    assert((ccAxSelector != NULL));
+    assert((cAccessibleCompletionUpcallName != NULL));
+
+    JNI_COCOA_ENTER(env);
+        const jobject cAccessibleGlobal = (*env)->NewGlobalRef(env, cAccessible);
+
+        if ((*env)->ExceptionCheck(env) == JNI_TRUE) {
+            if (cAccessibleGlobal != NULL) {
+                (*env)->DeleteGlobalRef(env, cAccessibleGlobal);
+            }
+            return;
+        }
+
+        const id ccAx = (CommonComponentAccessibility *)jlong_to_ptr(ccAxJavaPtr);
+
+        [ThreadUtilities performOnMainThreadWaiting:NO block:^{
+            [ccAx performSelector:ccAxSelector];
+
+            JNIEnv * const env = [ThreadUtilities getJNIEnv];
+            if ( (env != NULL) && (cAccessibleGlobal != NULL) ) {
+                (void)JNU_CallMethodByName(env, NULL, cAccessibleGlobal, cAccessibleCompletionUpcallName, "()V");
+
+                (*env)->DeleteGlobalRef(env, cAccessibleGlobal);
+
+                CHECK_EXCEPTION();
+            }
+        }];
+    JNI_COCOA_EXIT(env);
+}
 
 /*
  * Class:     sun_lwawt_macosx_CAccessible
@@ -1235,14 +1367,9 @@ static jobject sAccessibilityClass = NULL;
  * Signature: (J)V
  */
 JNIEXPORT void JNICALL Java_sun_lwawt_macosx_CAccessible_treeNodeExpanded
-  (JNIEnv *env, jclass jklass, jlong element)
+  (JNIEnv *env, jobject self, jlong element)
 {
-    JNI_COCOA_ENTER(env);
-        [ThreadUtilities performOnMainThread:@selector(postTreeNodeExpanded)
-                         on:(CommonComponentAccessibility *)jlong_to_ptr(element)
-                         withObject:nil
-                         waitUntilDone:NO];
-    JNI_COCOA_EXIT(env);
+    treeNodeExpandedCollapsedImpl(env, self, element, @selector(postTreeNodeExpanded), "onProcessedTreeNodeExpandedEvent");
 }
 
 /*
@@ -1251,14 +1378,9 @@ JNIEXPORT void JNICALL Java_sun_lwawt_macosx_CAccessible_treeNodeExpanded
  * Signature: (J)V
  */
 JNIEXPORT void JNICALL Java_sun_lwawt_macosx_CAccessible_treeNodeCollapsed
-  (JNIEnv *env, jclass jklass, jlong element)
+  (JNIEnv *env, jobject self, jlong element)
 {
-    JNI_COCOA_ENTER(env);
-        [ThreadUtilities performOnMainThread:@selector(postTreeNodeCollapsed)
-                         on:(CommonComponentAccessibility *)jlong_to_ptr(element)
-                         withObject:nil
-                         waitUntilDone:NO];
-    JNI_COCOA_EXIT(env);
+    treeNodeExpandedCollapsedImpl(env, self, element, @selector(postTreeNodeCollapsed), "onProcessedTreeNodeCollapsedEvent");
 }
 
 /*
@@ -1323,4 +1445,119 @@ JNIEXPORT void JNICALL Java_sun_lwawt_macosx_CAccessible_menuItemSelected
                          withObject:nil
                          waitUntilDone:NO];
     JNI_COCOA_EXIT(env);
+}
+
+/*
+ * Class:     sun_lwawt_macosx_CAccessibility
+ * Method:    focusChanged
+ * Signature: ()V
+ */
+JNIEXPORT void JNICALL Java_sun_lwawt_macosx_CAccessibility_focusChanged
+        (JNIEnv *env, jobject jthis)
+{
+    JNI_COCOA_ENTER(env);
+        [ThreadUtilities performOnMainThread:@selector(postFocusChanged:)
+                         on:[CommonComponentAccessibility class]
+                         withObject:nil
+                         waitUntilDone:NO];
+    JNI_COCOA_EXIT(env);
+}
+
+/*
+ * Class:     sun_lwawt_macosx_CAccessible
+ * Method:    updateZoomFocus
+ * Signature: (I)V
+ */
+JNIEXPORT void JNICALL Java_sun_lwawt_macosx_CAccessible_updateZoomFocus
+        (JNIEnv *env, jclass jklass, jlong element)
+{
+    if (!UAZoomEnabled()) return;
+
+    JNI_COCOA_ENTER(env);
+        [ThreadUtilities performOnMainThread:@selector(postZoomChangeFocus)
+                         on:(CommonComponentAccessibility *) jlong_to_ptr(element)
+                         withObject:nil
+                         waitUntilDone:NO];
+    JNI_COCOA_EXIT(env);
+}
+
+
+static void nativeAnnounceAppKit(jobject jAccessible, NSString *text, NSNumber *javaPriority);
+
+/*
+ * Class:     sun_swing_AccessibleAnnouncer
+ * Method:    nativeAnnounce
+ * Signature: (Ljavax/accessibility/Accessible;Ljava/lang/String;I)V
+ */
+JNIEXPORT void JNICALL Java_sun_swing_AccessibleAnnouncer_nativeAnnounce
+        (JNIEnv *env, jclass cls, jobject jAccessible, jstring str, jint priority)
+{
+    JNI_COCOA_ENTER(env);
+
+    NSString *const text = JavaStringToNSString(env, str);
+    NSNumber *const javaPriority = [NSNumber numberWithInt:priority];
+
+    // From JNI specification:
+    // > Local references are only valid in the thread in which they are created.
+    // > The native code must not pass local references from one thread to another.
+    //
+    // So we have to create a global ref and pass it to the AppKit thread.
+    const jobject jAccessibleGlobalRef = (jAccessible == NULL) ? NULL : (*env)->NewGlobalRef(env, jAccessible);
+
+    [ThreadUtilities performOnMainThreadWaiting:YES block:^{
+        nativeAnnounceAppKit(jAccessibleGlobalRef, text, javaPriority);
+    }];
+
+    if (jAccessibleGlobalRef != NULL) {
+        (*env)->DeleteGlobalRef(env, jAccessibleGlobalRef);
+    }
+
+    JNI_COCOA_EXIT(env);
+}
+
+void nativeAnnounceAppKit(
+    const jobject jAccessible,
+    NSString * const text,
+    NSNumber * const javaPriority
+) {
+    AWT_ASSERT_APPKIT_THREAD;
+    assert((text != NULL));
+    assert((javaPriority != NULL));
+
+    JNIEnv* const env = [ThreadUtilities getJNIEnv];
+    if (env == NULL) { // unlikely
+        NSLog(@"%s: failed to get JNIEnv instance\n%@\n", __func__, [NSThread callStackSymbols]);
+        return; // I believe it's dangerous to go on announcing in that case
+    }
+
+    id caller = nil;
+
+    // The meaning of this block is the following:
+    //   if jAccessible is an instance of "javax/accessibility/Accessible"
+    //   and sun.lwawt.macosx.CAccessible#getCAccessible(jAccessible) returns a non-null object
+    //   then we obtain its private field sun.lwawt.macosx.CAccessible#ptr
+    //     (which is a pointer to a native "part" of the accessible component)
+    //   and assign it to caller
+    if (jAccessible != NULL) {
+        DECLARE_CLASS(jc_Accessible, "javax/accessibility/Accessible");
+
+        if ((*env)->IsInstanceOf(env, jAccessible, jc_Accessible) == JNI_TRUE) {
+            const jobject jCAX = [CommonComponentAccessibility getCAccessible:jAccessible withEnv:env];
+
+            if (jCAX != NULL) {
+                GET_CACCESSIBLE_CLASS();
+                DECLARE_FIELD(jf_ptr, sjc_CAccessible, "ptr", "J");
+
+                caller = (CommonComponentAccessibility*)jlong_to_ptr((*env)->GetLongField(env, jCAX, jf_ptr));
+
+                (*env)->DeleteLocalRef(env, jCAX);
+            }
+        }
+    }
+
+    if (caller == nil) {
+        caller = [NSApp accessibilityFocusedUIElement];
+    }
+
+    [CommonComponentAccessibility postAnnounceWithCaller:caller andText:text andPriority:javaPriority];
 }

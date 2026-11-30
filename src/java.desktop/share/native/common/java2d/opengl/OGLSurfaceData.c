@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2003, 2024, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2003, 2025, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -41,6 +41,10 @@ extern jboolean OGLSD_InitOGLWindow(JNIEnv *env, OGLSDOps *oglsdo);
 extern void OGLSD_DestroyOGLSurface(JNIEnv *env, OGLSDOps *oglsdo);
 
 void OGLSD_SetNativeDimensions(JNIEnv *env, OGLSDOps *oglsdo, jint w, jint h);
+extern void OGLBlitRasterToSurface(OGLSDOps *dstOps, jlong pRaster, jint width, jint height,
+                   OGLPixelFormat *pf,
+                   jint sx1, jint sy1, jint sx2, jint sy2,
+                   jdouble dx1, jdouble dy1, jdouble dx2, jdouble dy2);
 
 /**
  * This table contains the "pixel formats" for all system memory surfaces
@@ -142,9 +146,9 @@ OGLSD_InitTextureObject(OGLSDOps *oglsdo,
     GLsizei texWidth, texHeight, realWidth, realHeight;
     GLint texMax;
 
-    J2dTraceLn4(J2D_TRACE_INFO,
-                "OGLSD_InitTextureObject: w=%d h=%d opq=%d nonpow2=%d",
-                width, height, isOpaque, texNonPow2);
+    J2dTraceLn(J2D_TRACE_INFO,
+               "OGLSD_InitTextureObject: w=%d h=%d opq=%d nonpow2=%d",
+               width, height, isOpaque, texNonPow2);
 
     if (oglsdo == NULL) {
         J2dRlsTraceLn(J2D_TRACE_ERROR,
@@ -175,9 +179,9 @@ OGLSD_InitTextureObject(OGLSDOps *oglsdo,
         texProxyTarget = GL_PROXY_TEXTURE_2D;
     }
 
-    J2dTraceLn3(J2D_TRACE_VERBOSE,
-                "  desired texture dimensions: w=%d h=%d max=%d",
-                texWidth, texHeight, texMax);
+    J2dTraceLn(J2D_TRACE_VERBOSE,
+               "  desired texture dimensions: w=%d h=%d max=%d",
+               texWidth, texHeight, texMax);
 
     // if either dimension is 0, we cannot allocate a texture with the
     // requested dimensions
@@ -200,9 +204,8 @@ OGLSD_InitTextureObject(OGLSDOps *oglsdo,
     // if the requested dimensions and proxy dimensions don't match,
     // we shouldn't attempt to create the texture
     if ((realWidth != texWidth) || (realHeight != texHeight)) {
-        J2dRlsTraceLn2(J2D_TRACE_ERROR,
-            "OGLSD_InitTextureObject: actual (w=%d h=%d) != requested",
-                       realWidth, realHeight);
+        J2dRlsTraceLn(J2D_TRACE_ERROR, "OGLSD_InitTextureObject: "\
+                      "actual (w=%d h=%d) != requested", realWidth, realHeight);
         return JNI_FALSE;
     }
 
@@ -227,8 +230,8 @@ OGLSD_InitTextureObject(OGLSDOps *oglsdo,
     OGLSD_INIT_TEXTURE_FILTER(oglsdo, GL_NEAREST);
     OGLSD_RESET_TEXTURE_WRAP(texTarget);
 
-    J2dTraceLn3(J2D_TRACE_VERBOSE, "  created texture: w=%d h=%d id=%d",
-                width, height, texID);
+    J2dTraceLn(J2D_TRACE_VERBOSE, "  created texture: w=%d h=%d id=%d",
+               width, height, texID);
 
     return JNI_TRUE;
 }
@@ -246,8 +249,8 @@ Java_sun_java2d_opengl_OGLSurfaceData_initTexture
 {
     OGLSDOps *oglsdo = (OGLSDOps *)jlong_to_ptr(pData);
 
-    J2dTraceLn2(J2D_TRACE_INFO, "OGLSurfaceData_initTexture: w=%d h=%d",
-                width, height);
+    J2dTraceLn(J2D_TRACE_INFO, "OGLSurfaceData_initTexture: w=%d h=%d",
+               width, height);
 
     if (oglsdo == NULL) {
         J2dRlsTraceLn(J2D_TRACE_ERROR,
@@ -306,8 +309,8 @@ OGLSD_InitFBObject(GLuint *fbobjectID, GLuint *depthID,
     jboolean foundDepth = JNI_FALSE;
     int i;
 
-    J2dTraceLn3(J2D_TRACE_INFO, "OGLSD_InitFBObject: w=%d h=%d texid=%d",
-                textureWidth, textureHeight, textureID);
+    J2dTraceLn(J2D_TRACE_INFO, "OGLSD_InitFBObject: w=%d h=%d texid=%d",
+               textureWidth, textureHeight, textureID);
 
     // initialize framebuffer object
     j2d_glGenFramebuffersEXT(1, &fboTmpID);
@@ -334,9 +337,9 @@ OGLSD_InitFBObject(GLuint *fbobjectID, GLuint *depthID,
         // creation of depth buffer could potentially fail, so check for error
         error = j2d_glGetError();
         if (error != GL_NO_ERROR) {
-            J2dTraceLn2(J2D_TRACE_VERBOSE,
-                "OGLSD_InitFBObject: could not create depth buffer: depth=%d error=%x",
-                           depthSize, error);
+            J2dTraceLn(J2D_TRACE_VERBOSE, "OGLSD_InitFBObject: "\
+                       "could not create depth buffer: depth=%d error=%x",
+                       depthSize, error);
             j2d_glDeleteRenderbuffersEXT(1, &depthTmpID);
             continue;
         }
@@ -351,15 +354,15 @@ OGLSD_InitFBObject(GLuint *fbobjectID, GLuint *depthID,
 
         if (status == GL_FRAMEBUFFER_COMPLETE_EXT) {
             // we found a valid format, so break out of the loop
-            J2dTraceLn1(J2D_TRACE_VERBOSE,
-                        "  framebuffer is complete: depth=%d", depthSize);
+            J2dTraceLn(J2D_TRACE_VERBOSE,
+                       "  framebuffer is complete: depth=%d", depthSize);
             foundDepth = JNI_TRUE;
             break;
         } else {
             // this depth format didn't work, so delete and try another format
-            J2dTraceLn2(J2D_TRACE_VERBOSE,
-                        "  framebuffer is incomplete: depth=%d status=%x",
-                        depthSize, status);
+            J2dTraceLn(J2D_TRACE_VERBOSE,
+                       "  framebuffer is incomplete: depth=%d status=%x",
+                       depthSize, status);
             j2d_glDeleteRenderbuffersEXT(1, &depthTmpID);
         }
     }
@@ -398,9 +401,9 @@ Java_sun_java2d_opengl_OGLSurfaceData_initFBObject
     OGLSDOps *oglsdo = (OGLSDOps *)jlong_to_ptr(pData);
     GLuint fbobjectID, depthID;
 
-    J2dTraceLn2(J2D_TRACE_INFO,
-                "OGLSurfaceData_initFBObject: w=%d h=%d",
-                width, height);
+    J2dTraceLn(J2D_TRACE_INFO,
+               "OGLSurfaceData_initFBObject: w=%d h=%d",
+               width, height);
 
     if (oglsdo == NULL) {
         J2dRlsTraceLn(J2D_TRACE_ERROR,
@@ -526,6 +529,74 @@ Java_sun_java2d_opengl_OGLSurfaceData_getTextureID
     return (jint)oglsdo->textureID;
 }
 
+JNIEXPORT jboolean JNICALL
+Java_sun_java2d_opengl_OGLSurfaceData_loadNativeRasterWithRects
+        (JNIEnv *env, jclass clazz,
+         jlong sdops, jlong pRaster, jint width, jint height, jlong pRects, jint rectsCount)
+{
+    OGLSDOps *oglsdo = (OGLSDOps *)jlong_to_ptr(sdops);
+    if (oglsdo == NULL || pRaster == 0) {
+        J2dRlsTraceLn(J2D_TRACE_ERROR, "OGLSurfaceData_loadNativeRasterWithRects: params are null");
+        return JNI_FALSE;
+    }
+    //fprintf(stderr, "OGLSurfaceData_loadNativeRasterWithRects: ops=%p r=%p rCount=%d tt=%d texId=%d\n", (void*)sdops, (void*)pRaster, rectsCount, oglsdo->textureTarget, oglsdo->textureID);
+
+    // Set state.
+    OGLPixelFormat pf = PixelFormats[1];
+    const int viaTexSubImage = oglsdo->drawableType != OGLSD_FBOBJECT;
+    // NOTE: both types works correctly under OSX (probably need to choose the fastest one)
+    if (viaTexSubImage) {
+        J2dTraceLn(J2D_TRACE_VERBOSE, "OGLSurfaceData_loadNativeRasterWithRects: via glTexSubImage2D");
+        j2d_glEnable(GL_TEXTURE_2D);
+        j2d_glPixelStorei(GL_UNPACK_ROW_LENGTH, width);
+        j2d_glBindTexture(GL_TEXTURE_2D, oglsdo->textureID);
+    } else {
+        J2dTraceLn(J2D_TRACE_VERBOSE, "OGLSurfaceData_loadNativeRasterWithRects: via glDrawPix (i.e. OGLBlitSwToSurface)");
+    }
+
+    // Render.
+    if (pRects == 0 || rectsCount < 1) {
+        J2dTraceLn(J2D_TRACE_VERBOSE, "OGLSurfaceData_loadNativeRasterWithRects: do full copy of raster:");
+        //unsigned char * r = (unsigned char *)pRaster;
+        //fprintf(stderr, "\t %d,%d,%d,%d,%d,%d,%d,%d....\n", r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+        if (viaTexSubImage) {
+            j2d_glTexSubImage2D(oglsdo->textureTarget, 0,
+                                0, 0, width, height,
+                                pf.format, pf.type, (GLvoid*)pRaster);
+        } else {
+            OGLBlitRasterToSurface(oglsdo, pRaster, width, height, &pf,
+                               0, 0, width, height,
+                               0, 0, width, height);        }
+    } else {
+        int32_t *pr = (int32_t *) pRects;
+        for (int c = 0; c < rectsCount; ++c) {
+            int32_t x = *(pr++);
+            int32_t y = *(pr++);
+            int32_t w = *(pr++);
+            int32_t h = *(pr++);
+            if (viaTexSubImage) {
+                const GLvoid *srcBytes = (char *)pRaster + y*width*4 + x*4;
+                //fprintf(stderr, "\t[%d, %d, %d, %d] %d\n", x, y, w, h, (int)((char*)srcBytes - (char*)pRaster));
+                j2d_glTexSubImage2D(oglsdo->textureTarget, 0,
+                                    x, y, w, h,
+                                    pf.format, pf.type, srcBytes);
+            } else {
+                OGLBlitRasterToSurface(oglsdo, pRaster, width, height, &pf,
+                                       x, y, x + w, y + h,
+                                       x, y, x + w, y + h);
+            }
+        }
+    }
+
+    // Restore state.
+    if (viaTexSubImage) {
+        j2d_glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    }
+
+    return JNI_TRUE;
+}
+
+
 /**
  * Initializes nativeWidth/Height fields of the surfaceData object with
  * passed arguments.
@@ -555,8 +626,8 @@ OGLSD_SetNativeDimensions(JNIEnv *env, OGLSDOps *oglsdo,
 void
 OGLSD_Delete(JNIEnv *env, OGLSDOps *oglsdo)
 {
-    J2dTraceLn1(J2D_TRACE_INFO, "OGLSD_Delete: type=%d",
-                oglsdo->drawableType);
+    J2dTraceLn(J2D_TRACE_INFO, "OGLSD_Delete: type=%d",
+               oglsdo->drawableType);
 
     if (oglsdo->drawableType == OGLSD_TEXTURE) {
         if (oglsdo->textureID != 0) {

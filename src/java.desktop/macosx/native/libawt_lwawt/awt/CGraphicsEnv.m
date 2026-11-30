@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2011, 2015, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2011, 2025, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -23,12 +23,23 @@
  * questions.
  */
 
+#import <Metal/Metal.h>
+#import <Trace.h>
+#import "sun_awt_CGraphicsEnvironment.h"
 #import "AWT_debug.h"
 
 #import "JNIUtilities.h"
 #import "ThreadUtilities.h"
 
 #define MAX_DISPLAYS 64
+
+#ifdef DEBUG
+    static const BOOL TRACE_DISPLAY_CALLBACKS = YES;
+#else
+    static const BOOL TRACE_DISPLAY_CALLBACKS = NO;
+#endif
+
+extern void dumpDisplayInfo(jint displayID);
 
 /*
  * Class:     sun_awt_CGraphicsEnvironment
@@ -106,25 +117,91 @@ Java_sun_awt_CGraphicsEnvironment_getMainDisplayID
  * Post the display reconfiguration event.
  */
 static void displaycb_handle
-(CGDirectDisplayID display, CGDisplayChangeSummaryFlags flags, void *userInfo)
+(CGDirectDisplayID displayId, CGDisplayChangeSummaryFlags flags, void *userInfo)
 {
-    if (flags == kCGDisplayBeginConfigurationFlag) return;
+AWT_ASSERT_APPKIT_THREAD;
+JNIEnv *env = [ThreadUtilities getJNIEnv];
+JNI_COCOA_ENTER(env);
 
-    [ThreadUtilities performOnMainThreadWaiting:NO block:^() {
+    /*
+     * RunLoop interactions with callbacks means several RunLoop iterations may be needed to run these callbacks
+     * within dispatch_queue (RunLoopBeforeSources -> RunLoopExit)
+     */
+    const jobject cgeRef = (jobject)userInfo;
 
-        JNIEnv *env = [ThreadUtilities getJNIEnvUncached];
-        jobject cgeRef = (jobject)userInfo;
+    if (TRACE_DISPLAY_CALLBACKS) {
+        NSLog(@"CGraphicsEnv::displaycb_handle(displayId: %d, flags: %d, cgeRef: %p)",
+              displayId, flags, cgeRef);
+    }
 
+    if (flags == kCGDisplayBeginConfigurationFlag) {
+        /*
+         * During the Reconfigure transaction consituted by
+         * [Begin(each displayID) ... -> Finished(each displayID) callbacks]
+         * run by RunLoop (__CFRUNLOOP_IS_SERVICING_THE_MAIN_DISPATCH_QUEUE__),
+         * the begin and finished loops are running callbacks for each displayID which can not modify the RunLoop state
+         * during the complete [Begin -> END] reconfigure transaction
+         * ie appkit thread can not wait ie LWCToolkit.invokeAndWait(task, target ...) is forbidden.
+         */
+        // Avoid LWCToolkit.invokeAndWait() calls since first Begin(each displayID) callback:
+        [ThreadUtilities setBlockingMainThread:true];
+        return;
+    }
+
+    // Processing display changes (Finished called by _displayReconfigurationFinished):
+
+    // first register Main RunLoop callback to ensure blockingMainThread = false anyway:
+    if ([ThreadUtilities hasMainThreadRunLoopCallback:MAIN_CALLBACK_CGDISPLAY_RECONFIGURE] == NO) {
+        // avoid creating block if not needed:
+        [ThreadUtilities registerMainThreadRunLoopCallback:MAIN_CALLBACK_CGDISPLAY_RECONFIGURE
+                                                     block:^()
+        {
+            if (TRACE_DISPLAY_CALLBACKS) {
+                NSLog(@"CGraphicsEnv::displaycb_handle(cgeRef: %p) - _displayReconfigurationFinished()",
+                      cgeRef);
+            }
+            @try {
+                jobject graphicsEnv = (*env)->NewLocalRef(env, cgeRef);
+                if (graphicsEnv == NULL) return; // ref already GC'd
+                DECLARE_CLASS(jc_CGraphicsEnvironment, "sun/awt/CGraphicsEnvironment");
+                DECLARE_METHOD(jm_displayReconfigurationFinished,
+                               jc_CGraphicsEnvironment, "_displayReconfigurationFinished", "()V");
+                (*env)->CallVoidMethod(env, graphicsEnv, jm_displayReconfigurationFinished);
+                (*env)->DeleteLocalRef(env, graphicsEnv);
+                CHECK_EXCEPTION();
+            } @finally {
+                // Allow LWCToolkit.invokeAndWait() once Finished callbacks:
+                [ThreadUtilities setBlockingMainThread:false];
+
+                if (TRACE_DISPLAY_CALLBACKS) {
+                    NSLog(@"CGraphicsEnv::displaycb_handle(cgeRef: %p) - _displayReconfigurationFinished() done.",
+                          cgeRef);
+                }
+            }
+        }];
+    }
+    if (TRACE_DISPLAY_CALLBACKS) {
+        dumpDisplayInfo(displayId);
+    }
+
+    // braces to reduce variable scope
+    {
         jobject graphicsEnv = (*env)->NewLocalRef(env, cgeRef);
         if (graphicsEnv == NULL) return; // ref already GC'd
         DECLARE_CLASS(jc_CGraphicsEnvironment, "sun/awt/CGraphicsEnvironment");
         DECLARE_METHOD(jm_displayReconfiguration,
-                jc_CGraphicsEnvironment, "_displayReconfiguration","(IZ)V");
+                jc_CGraphicsEnvironment, "_displayReconfiguration","(II)V");
         (*env)->CallVoidMethod(env, graphicsEnv, jm_displayReconfiguration,
-                (jint) display, (jboolean) flags & kCGDisplayRemoveFlag);
+                               (jint) displayId, (jint) flags);
         (*env)->DeleteLocalRef(env, graphicsEnv);
         CHECK_EXCEPTION();
-    }];
+
+        if (TRACE_DISPLAY_CALLBACKS) {
+            NSLog(@"CGraphicsEnv::displaycb_handle(displayId: %d, flags: %d, cgeRef: %p) - _displayReconfiguration() done.",
+                  displayId, flags, cgeRef);
+        }
+    }
+JNI_COCOA_EXIT(env);
 }
 
 /*
@@ -178,4 +255,42 @@ JNI_COCOA_ENTER(env);
     (*env)->DeleteWeakGlobalRef(env, cgeRef);
 
 JNI_COCOA_EXIT(env);
+}
+
+JNIEXPORT jint JNICALL Java_sun_awt_CGraphicsEnvironment_initMetal
+    (JNIEnv *env, jclass mtlgc, jstring shadersLibName)
+{
+    __block jint ret = sun_awt_CGraphicsEnvironment_MTL_ERROR;
+
+    JNI_COCOA_ENTER(env);
+
+        __block NSString* path = NormalizedPathNSStringFromJavaString(env, shadersLibName);
+
+        [ThreadUtilities performOnMainThreadWaiting:YES block:^() {
+
+          id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+          if (device != nil) {
+              NSError* error = nil;
+              id<MTLLibrary> lib = [device newLibraryWithFile:path error:&error];
+              if (lib != nil) {
+                  ret = sun_awt_CGraphicsEnvironment_MTL_SUPPORTED;
+              } else {
+                  J2dRlsTraceLn(J2D_TRACE_ERROR, "CGraphicsEnvironment_initMetal - "
+                                                 "Failed to load Metal shader library.");
+                  ret = sun_awt_CGraphicsEnvironment_MTL_NO_SHADER_LIB;
+              }
+          } else {
+              J2dRlsTraceLn(J2D_TRACE_ERROR, "CGraphicsEnvironment_initMetal - "
+                                             "Failed to create MTLDevice.");
+              ret = sun_awt_CGraphicsEnvironment_MTL_NO_DEVICE;
+          }
+        }];
+
+    JNI_COCOA_EXIT(env);
+    return ret;
+}
+
+JNIEXPORT jboolean JNICALL Java_sun_awt_CGraphicsEnvironment_isBuiltinDisplayNative
+        (JNIEnv *env, jclass cgenv, jint displayId) {
+    return CGDisplayIsBuiltin(displayId);
 }

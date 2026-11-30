@@ -50,6 +50,7 @@ import java.awt.KeyboardFocusManager;
 import java.awt.Label;
 import java.awt.MenuComponent;
 import java.awt.Panel;
+import java.awt.Point;
 import java.awt.RenderingHints;
 import java.awt.ScrollPane;
 import java.awt.Scrollbar;
@@ -90,6 +91,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 
+import com.jetbrains.exported.JBRApi;
 import sun.awt.im.InputContext;
 import sun.awt.image.ByteArrayImageSource;
 import sun.awt.image.FileImageSource;
@@ -229,16 +231,53 @@ public abstract class SunToolkit extends Toolkit
             Boolean.getBoolean("awt.lock.fair"));
     private static final Condition AWT_LOCK_COND = AWT_LOCK.newCondition();
 
-    public static final void awtLock() {
-        AWT_LOCK.lock();
+    public interface AwtLockListener {
+        void afterAwtLocked();
+        void beforeAwtUnlocked();
     }
 
-    public static final boolean awtTryLock() {
-        return AWT_LOCK.tryLock();
+    private static java.util.List<AwtLockListener> awtLockListeners;
+    public static synchronized void addAwtLockListener(AwtLockListener l) {
+        if (awtLockListeners == null) {
+             awtLockListeners = Collections.synchronizedList(new ArrayList<>());
+        }
+        awtLockListeners.add(l);
     }
 
-    public static final void awtUnlock() {
+    public static void awtLock() {
+        // fast-path:
+        if (!awtTryLock()) {
+            // lock() may block current thread = wait:
+            AWT_LOCK.lock();
+            // AWT_LOCK owned by the current thread
+            if (awtLockListeners != null) {
+                awtLockListeners.forEach(AwtLockListener::afterAwtLocked);
+            }
+        }
+    }
+
+    public static boolean awtTryLock() {
+        try {
+            final boolean acquired = AWT_LOCK.tryLock(0L, TimeUnit.NANOSECONDS);
+            if (acquired && (awtLockListeners != null)) {
+                awtLockListeners.forEach(AwtLockListener::afterAwtLocked);
+            }
+            return acquired;
+        } catch (InterruptedException ie) {
+            PlatformLogger.getLogger(SunToolkit.class.getName())
+                    .fine("awtTryLock() interrupted");
+        }
+        return false;
+    }
+
+    public static void awtUnlock() {
+        if (awtLockListeners != null) {
+            awtLockListeners.forEach(AwtLockListener::beforeAwtUnlocked);
+        }
+        // AWT_LOCK is owned by current thread
         AWT_LOCK.unlock();
+        // AWT_LOCK is no more owned by current thread,
+        // 1 waiting thread will wake up and take the AWT_LOCK
     }
 
     public static final void awtLockWait()
@@ -253,11 +292,13 @@ public abstract class SunToolkit extends Toolkit
         AWT_LOCK_COND.await(timeout, TimeUnit.MILLISECONDS);
     }
 
-    public static final void awtLockNotify() {
+    public static final void awtLockNotify()
+    {
         AWT_LOCK_COND.signal();
     }
 
-    public static final void awtLockNotifyAll() {
+    public static final void awtLockNotifyAll()
+    {
         AWT_LOCK_COND.signalAll();
     }
 
@@ -472,6 +513,14 @@ public abstract class SunToolkit extends Toolkit
      * Post AWTEvent of high priority.
      */
     public static void postPriorityEvent(final AWTEvent e) {
+        if (e.getID() == WindowEvent.WINDOW_LOST_FOCUS &&
+                e instanceof TimedWindowEvent)
+        {
+            TimedWindowEvent twe = (TimedWindowEvent)e;
+            ((SunToolkit)Toolkit.getDefaultToolkit()).
+                    setWindowDeactivationTime((Window)twe.getSource(), twe.getWhen());
+        }
+
         PeerEvent pe = new PeerEvent(Toolkit.getDefaultToolkit(), new Runnable() {
                 @Override
                 public void run() {
@@ -583,6 +632,25 @@ public abstract class SunToolkit extends Toolkit
         if (eventThrowable != null) {
             throw new InvocationTargetException(eventThrowable);
         }
+    }
+
+    /**
+     * Must be called on the Event Dispatching thread.
+     * <p>
+     * Executes the runnable so that it can perform a non-blocking invocation on the toolkit thread.
+     * By default executes the runnable in place. Toolkits which can not rely on the default behavior
+     * provide platform-specific implementation to ensure the non-blocking invocation.
+     * <p>
+     * The method may be unsafe and is only used (externally) in critical deadlock-prone cases.
+     *
+     * @param runnable the runnable to execute
+     * @throws Error when called on not Event Dispatching thread
+     */
+    public void unsafeNonblockingExecute(Runnable runnable) {
+        if (!EventQueue.isDispatchThread()) {
+            throw new Error("the method must be called on the Event Dispatching thread");
+        }
+        if (runnable != null) runnable.run();
     }
 
     /*
@@ -1821,8 +1889,12 @@ public abstract class SunToolkit extends Toolkit
      *
      * @return true if running on Wayland, false otherwise
      */
-    public boolean isRunningOnWayland() {
+    public boolean isRunningOnXWayland() {
         return false;
+    }
+
+    public boolean isRunningOnWayland() {
+        return isRunningOnXWayland();
     }
 
     public void dismissPopupOnFocusLostIfNeeded(Window invoker) {}
@@ -1889,6 +1961,10 @@ public abstract class SunToolkit extends Toolkit
         return false;
     }
 
+    public boolean popupMenusAreSpecial() {
+        return false;
+    }
+
     /**
      * Returns whether or not a containing top level window for the passed
      * component is
@@ -1929,6 +2005,10 @@ public abstract class SunToolkit extends Toolkit
      * to return true.
      */
     public boolean needUpdateWindow() {
+        return false;
+    }
+
+    public boolean needUpdateWindowAfterPaint() {
         return false;
     }
 
@@ -2006,6 +2086,23 @@ public abstract class SunToolkit extends Toolkit
         return AWTAccessor.getAWTEventAccessor().isSystemGenerated(e);
     }
 
+    @JBRApi.Service
+    @JBRApi.Provides("RelativePointerMovement")
+    public interface RelativePointerMovementInfoProvider {
+        private static RelativePointerMovementInfoProvider create() {
+            var tk = Toolkit.getDefaultToolkit();
+            if (tk instanceof ComponentFactory cf) {
+                var mouseInfoPeer = cf.getMouseInfoPeer();
+                if (mouseInfoPeer instanceof RelativePointerMovementInfoProvider p){
+                    return p;
+                }
+            }
+
+            throw new JBRApi.ServiceNotAvailableException("Service not supported for toolkit " + tk.getClass().getName());
+        }
+
+        Point getAccumulatedMouseDeltaAndReset();
+    }
 } // class SunToolkit
 
 

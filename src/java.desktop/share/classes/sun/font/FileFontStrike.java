@@ -35,11 +35,13 @@ import java.awt.geom.GeneralPath;
 import java.awt.geom.NoninvertibleTransformException;
 import java.awt.geom.Point2D;
 import java.awt.geom.Rectangle2D;
+import java.security.AccessController;
+import java.security.PrivilegedAction;
 import java.util.concurrent.ConcurrentHashMap;
 import static sun.awt.SunHints.*;
 import sun.java2d.pipe.OutlineTextRenderer;
 
-
+@SuppressWarnings("removal")
 public class FileFontStrike extends PhysicalStrike {
 
     /* fffe and ffff are values we specially interpret as meaning
@@ -112,6 +114,72 @@ public class FileFontStrike extends PhysicalStrike {
 
     /* Used only for communication to native layer */
     private int intPtSize;
+
+    // -1 - undefined, 0 - horizontal (normal direction), 1 - 90 degrees CCW, 2 - 180 degrees, 3 - 90 degrees CW
+    private int rotation = -1;
+
+    private static native boolean isDirectWriteAvailable();
+
+    private static boolean useNativesForRotatedText;
+
+    // force text-rendering pipeline to use FreeType
+    private static boolean forceFreeTypeRendering;
+
+    private static boolean useDirectWrite;
+
+    // DirectWrite rendering options' values can be found in MSDN documentation
+    // for IDWriteBitmapRenderTarget::DrawGlyphRun method and its parameters
+    // (https://msdn.microsoft.com/en-us/library/windows/desktop/dd368167(v=vs.85).aspx)
+
+    // Measuring mode doesn't seem to impact glyph rendering directly,
+    // but values other that 0 ('natural' measuring mode) seem to limit possible other options' values.
+    private static int dwMeasuringMode = 0;
+    // Only 'natural' and 'natural symmetric' rendering modes seem to use requested gamma value,
+    // so only they can be used to produce valid glyph images.
+    // 'Natural' mode is said to look better for smaller font sizes.
+    private static int dwRenderingMode = 4;
+    // 'Full' ClearType
+    private static float dwClearTypeLevel = 1;
+    // Disabling enhanced contrast - it doesn't seem to be doing anything for white-on-black glyphs being generated.
+    private static float dwEnhancedContrast = 0;
+    // gamma correction will be applied when glyph image is blitted onto target surface, so for a cached glyph image
+    // we don't need any gamma correction
+    private static float dwGamma = 1;
+    // use monitor-default pixel geometry
+    private static int dwPixelGeometry = -1;
+
+    static {
+        if (FontUtilities.isWindows && !FontUtilities.useJDKScaler && !GraphicsEnvironment.isHeadless()) {
+            String rotatedProperty = System.getProperty("rotated.text.native.rendering");
+            useNativesForRotatedText = rotatedProperty == null || Boolean.parseBoolean(rotatedProperty);
+            forceFreeTypeRendering = Boolean.getBoolean("freetype.font.rendering");
+            useDirectWrite = Boolean.getBoolean("directwrite.font.rendering") && isDirectWriteAvailable();
+            if (useDirectWrite) {
+                String options = System.getProperty("directwrite.font.rendering.options");
+                if (options != null) {
+                    String[] parts = options.split(":");
+                    if (parts.length > 0 && parts[0].length() > 0) {
+                        try { dwMeasuringMode = Integer.parseInt(parts[0]); } catch (NumberFormatException ignored) { }
+                    }
+                    if (parts.length > 1 && parts[1].length() > 0) {
+                        try { dwRenderingMode = Integer.parseInt(parts[1]); } catch (NumberFormatException ignored) { }
+                    }
+                    if (parts.length > 2 && parts[2].length() > 0) {
+                        try { dwClearTypeLevel = Float.parseFloat(parts[2]); } catch (NumberFormatException ignored) { }
+                    }
+                    if (parts.length > 3 && parts[3].length() > 0) {
+                        try { dwEnhancedContrast = Float.parseFloat(parts[3]); } catch (NumberFormatException ignored) { }
+                    }
+                    if (parts.length > 4 && parts[4].length() > 0) {
+                        try { dwGamma = Float.parseFloat(parts[4]); } catch (NumberFormatException ignored) { }
+                    }
+                    if (parts.length > 5 && parts[5].length() > 0) {
+                        try { dwPixelGeometry = Integer.parseInt(parts[5]); } catch (NumberFormatException ignored) { }
+                    }
+                }
+            }
+        }
+    }
 
     FileFontStrike(FileFont fileFont, FontStrikeDesc desc) {
         super(fileFont, desc);
@@ -195,6 +263,20 @@ public class FileFontStrike extends PhysicalStrike {
             pScalerContext = NullFontScaler.getNullScalerContext();
             return;
         }
+
+        /* Always get the image and the advance together for smaller sizes
+         * that are likely to be important to rendering performance.
+         * The pixel size of 48.0 can be thought of as
+         * "maximumSizeForGetImageWithAdvance".
+         * This should be no greater than OutlineTextRender.THRESHOLD.
+         */
+        double maxSz = 48.0;
+        getImageWithAdvance =
+                Math.abs(at.getScaleX()) <= maxSz &&
+                        Math.abs(at.getScaleY()) <= maxSz &&
+                        Math.abs(at.getShearX()) <= maxSz &&
+                        Math.abs(at.getShearY()) <= maxSz;
+
         /* First, see if native code should be used to create the glyph.
          * GDI will return the integer metrics, not fractional metrics, which
          * may be requested for this strike, so we would require here that :
@@ -207,12 +289,20 @@ public class FileFontStrike extends PhysicalStrike {
             !GraphicsEnvironment.isHeadless() &&
             !fileFont.useJavaRasterizer &&
             (desc.aaHint == INTVAL_TEXT_ANTIALIAS_LCD_HRGB ||
-             desc.aaHint == INTVAL_TEXT_ANTIALIAS_LCD_HBGR) &&
-            (matrix[1] == 0.0 && matrix[2] == 0.0 &&
-             matrix[0] == matrix[3] &&
-             matrix[0] >= 3.0 && matrix[0] <= 100.0) &&
-            !((TrueTypeFont)fileFont).useEmbeddedBitmapsForSize(intPtSize)) {
-            useNatives = true;
+             desc.aaHint == INTVAL_TEXT_ANTIALIAS_LCD_HBGR)) {
+            double pts = 0;
+            if (matrix[1] == 0.0 && matrix[2] == 0.0 && matrix[0] == matrix[3]) {
+                rotation = matrix[0] > 0 ? 0 : 2;
+                pts = Math.abs(matrix[0]);
+            } else if (matrix[0] == 0.0 && matrix[3] == 0.0 && matrix[1] == -matrix[2]) {
+                rotation = matrix[1] > 0 ? 3 : 1;
+                pts = Math.abs(matrix[1]);
+            }
+            intPtSize = (int) pts;
+            useNatives = !forceFreeTypeRendering && (rotation == 0 || rotation > 0 && useNativesForRotatedText) &&
+                    pts >= 3.0 && pts <= 100.0 && (getImageWithAdvance || desc.fmHint == INTVAL_FRACTIONALMETRICS_ON) &&
+                    !((TrueTypeFont)fileFont).useEmbeddedBitmapsForSize(intPtSize) &&
+                    !((TrueTypeFont)fileFont).hasCOLRTable();
         }
         if (FontUtilities.isLogging() && FontUtilities.isWindows) {
             FontUtilities.logInfo("Strike for " + fileFont + " at size = " + intPtSize +
@@ -224,19 +314,6 @@ public class FileFontStrike extends PhysicalStrike {
                  useEmbeddedBitmapsForSize(intPtSize));
         }
         this.disposer = new FontStrikeDisposer(fileFont, desc, pScalerContext);
-
-        /* Always get the image and the advance together for smaller sizes
-         * that are likely to be important to rendering performance.
-         * The pixel size of 48.0 can be thought of as
-         * "maximumSizeForGetImageWithAdvance".
-         * This should be no greater than OutlineTextRender.THRESHOLD.
-         */
-        double maxSz = 48.0;
-        getImageWithAdvance =
-            Math.abs(at.getScaleX()) <= maxSz &&
-            Math.abs(at.getScaleY()) <= maxSz &&
-            Math.abs(at.getShearX()) <= maxSz &&
-            Math.abs(at.getShearY()) <= maxSz;
 
         /* Some applications request advance frequently during layout.
          * If we are not getting and caching the image with the advance,
@@ -285,36 +362,63 @@ public class FileFontStrike extends PhysicalStrike {
                                                   int size,
                                                   int glyphCode,
                                                   boolean fracMetrics,
+                                                  int rotation,
+                                                  byte charset,
                                                   int fontDataSize);
+
+    private native long _getGlyphImageFromWindowsUsingDirectWrite(String family,
+                                                                  int style,
+                                                                  int size,
+                                                                  int glyphCode,
+                                                                  int rotation,
+                                                                  int measuringMode,
+                                                                  int renderingMode,
+                                                                  float clearTypeLevel,
+                                                                  float enhancedContrast,
+                                                                  float gamma,
+                                                                  int pixelGeometry,
+                                                                  byte charset);
 
     long getGlyphImageFromWindows(int glyphCode) {
         String family = fileFont.getFamilyName(null);
+        FontFamily fontFamily = FontFamily.getFamily(family);
         int style = desc.style & Font.BOLD | desc.style & Font.ITALIC
             | fileFont.getStyle();
+        if (fontFamily != null && fontFamily.getFont(style) != fileFont) {
+            style = fileFont.getStyle();
+        }
         int size = intPtSize;
-        long ptr = _getGlyphImageFromWindows
-            (family, style, size, glyphCode,
-             desc.fmHint == INTVAL_FRACTIONALMETRICS_ON,
-             ((TrueTypeFont)fileFont).fontDataSize);
-        if (ptr != 0) {
-            /* Get the advance from the JDK rasterizer. This is mostly
-             * necessary for the fractional metrics case, but there are
-             * also some very small number (<0.25%) of marginal cases where
-             * there is some rounding difference between windows and JDK.
-             * After these are resolved, we can restrict this extra
-             * work to the FM case.
-             */
-            float advance = getGlyphAdvance(glyphCode, false);
-            StrikeCache.setGlyphXAdvance(ptr, advance);
-            return ptr;
-        } else {
+        byte charset = fileFont.getSupportedCharset();
+        long ptr = 0;
+        if (useDirectWrite) {
+            ptr = _getGlyphImageFromWindowsUsingDirectWrite(family, style, size, glyphCode, rotation,
+                    dwMeasuringMode, dwRenderingMode, dwClearTypeLevel, dwEnhancedContrast, dwGamma, dwPixelGeometry,
+                    charset);
+            if (ptr == 0 && FontUtilities.isLogging()) {
+                FontUtilities.logWarning("Failed to render glyph via DirectWrite: code=" + glyphCode
+                        + ", fontFamily=" + family + ", style=" + style + ", size=" + size + ", rotation=" + rotation);
+            }
+        }
+        if (ptr == 0) {
+            boolean fm = desc.fmHint == INTVAL_FRACTIONALMETRICS_ON;
+            ptr = _getGlyphImageFromWindows(family, style, size, glyphCode, fm,
+                    rotation, charset, ((TrueTypeFont)fileFont).fontDataSize);
+            if (ptr != 0 && fm) {
+                Point2D.Float metrics = new Point2D.Float();
+                fileFont.getGlyphMetrics(pScalerContext, glyphCode, metrics);
+                StrikeCache.setGlyphXAdvance(ptr, metrics.x);
+                StrikeCache.setGlyphYAdvance(ptr, metrics.y);
+            }
+        }
+        if (ptr == 0) {
             if (FontUtilities.isLogging()) {
                 FontUtilities.logWarning("Failed to render glyph using GDI: code=" + glyphCode
                                     + ", fontFamily=" + family + ", style=" + style
                                     + ", size=" + size);
             }
-            return fileFont.getGlyphImage(pScalerContext, glyphCode);
+            ptr = fileFont.getGlyphImage(pScalerContext, glyphCode);
         }
+        return ptr;
     }
 
     /* Try the native strikes first, then try the fileFont strike */
@@ -381,16 +485,17 @@ public class FileFontStrike extends PhysicalStrike {
 
     /* The following method is called from CompositeStrike as a special case.
      */
-    int getSlot0GlyphImagePtrs(int[] glyphCodes, long[] images, int len) {
+    int getSlot0GlyphImagePtrs(int[] glyphCodes, long[] images, int len, int slotMask, int slotShift) {
 
         int convertedCnt = 0;
 
         for (int i=0; i<len; i++) {
             int glyphCode = glyphCodes[i];
-            if (glyphCode >>> 24 != 0) {
+            if ((glyphCode & slotMask) != 0) {
                 return convertedCnt;
             } else {
                 convertedCnt++;
+                glyphCode >>>= slotShift;
             }
             if (glyphCode >= INVISIBLE_GLYPHS) {
                 images[i] = StrikeCache.invisibleGlyphPtr;
@@ -741,13 +846,13 @@ public class FileFontStrike extends PhysicalStrike {
 
     private int getGlyphImageMinX(long ptr, int origMinX) {
 
-        int width = StrikeCache.getGlyphWidth(ptr);
-        int height = StrikeCache.getGlyphHeight(ptr);
-        int rowBytes = StrikeCache.getGlyphRowBytes(ptr);
-
-        if (rowBytes == width) {
+        byte format = StrikeCache.getGlyphFormat(ptr);
+        if (format != StrikeCache.PIXEL_FORMAT_LCD) {
             return origMinX;
         }
+
+        int height = StrikeCache.getGlyphHeight(ptr);
+        int rowBytes = StrikeCache.getGlyphRowBytes(ptr);
 
         if (StrikeCache.getGlyphImagePtr(ptr) == 0L) {
             return origMinX;
@@ -931,9 +1036,34 @@ public class FileFontStrike extends PhysicalStrike {
         return gp;
     }
 
-    GeneralPath getGlyphVectorOutline(int[] glyphs, float x, float y) {
-        return fileFont.getGlyphVectorOutline(pScalerContext,
-                                              glyphs, glyphs.length, x, y);
+    private
+        WeakReference<ConcurrentHashMap<Integer, GlyphRenderData>> glyphRenderDataMapRef;
+
+    GlyphRenderData getGlyphRenderData(int glyphCode, float x, float y) {
+
+        GlyphRenderData grd = null;
+        ConcurrentHashMap<Integer, GlyphRenderData> glyphRenderDataMap = null;
+
+        if (glyphRenderDataMapRef != null) {
+            glyphRenderDataMap = glyphRenderDataMapRef.get();
+            if (glyphRenderDataMap != null) {
+                grd = glyphRenderDataMap.get(glyphCode);
+            }
+        }
+
+        if (grd == null) {
+            grd = fileFont.getGlyphRenderData(pScalerContext, glyphCode, 0, 0);
+            if (glyphRenderDataMap == null) {
+                glyphRenderDataMap = new ConcurrentHashMap<>();
+                glyphRenderDataMapRef = new WeakReference<>(glyphRenderDataMap);
+            }
+            glyphRenderDataMap.put(glyphCode, grd);
+        }
+        grd = new GlyphRenderData(grd); // mutable!
+        if (x != 0f || y != 0f) {
+            grd.transform(AffineTransform.getTranslateInstance(x, y));
+        }
+        return grd;
     }
 
     protected void adjustPoint(Point2D.Float pt) {

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2011, 2024, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2011–2026, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -26,6 +26,7 @@
 package sun.lwawt.macosx;
 
 import sun.awt.SunToolkit;
+import sun.awt.event.KeyEventProcessing;
 import sun.lwawt.LWWindowPeer;
 import sun.lwawt.PlatformEventNotifier;
 
@@ -34,7 +35,7 @@ import java.awt.event.MouseEvent;
 import java.awt.event.InputEvent;
 import java.awt.event.MouseWheelEvent;
 import java.awt.event.KeyEvent;
-import java.util.Locale;
+import java.util.HashMap;
 
 /**
  * Translates NSEvents/NPCocoaEvents into AWT events.
@@ -46,6 +47,14 @@ final class CPlatformResponder {
     private int lastKeyPressCode = KeyEvent.VK_UNDEFINED;
     private final DeltaAccumulator deltaAccumulatorX = new DeltaAccumulator();
     private final DeltaAccumulator deltaAccumulatorY = new DeltaAccumulator();
+    private boolean momentumStarted;
+    private int momentumX;
+    private int momentumY;
+    private int momentumModifiers;
+    private int lastDraggedAbsoluteX;
+    private int lastDraggedAbsoluteY;
+    private int lastDraggedRelativeX;
+    private int lastDraggedRelativeY;
 
     CPlatformResponder(final PlatformEventNotifier eventNotifier,
                        final boolean isNpapiCallback) {
@@ -67,6 +76,18 @@ final class CPlatformResponder {
         int jeventType = isNpapiCallback ? NSEvent.npToJavaEventType(eventType) :
                                            NSEvent.nsToJavaEventType(eventType);
 
+        boolean dragged = jeventType == MouseEvent.MOUSE_DRAGGED;
+        if (dragged  // ignore dragged event that does not change any location
+                && lastDraggedAbsoluteX == absX && lastDraggedRelativeX == x
+                && lastDraggedAbsoluteY == absY && lastDraggedRelativeY == y) return;
+
+        if (dragged || jeventType == MouseEvent.MOUSE_PRESSED) {
+            lastDraggedAbsoluteX = absX;
+            lastDraggedAbsoluteY = absY;
+            lastDraggedRelativeX = x;
+            lastDraggedRelativeY = y;
+        }
+
         int jbuttonNumber = MouseEvent.NOBUTTON;
         int jclickCount = 0;
 
@@ -79,15 +100,24 @@ final class CPlatformResponder {
         }
 
         int jmodifiers = NSEvent.nsToJavaModifiers(modifierFlags);
-        if ((jeventType == MouseEvent.MOUSE_PRESSED) && (jbuttonNumber > MouseEvent.NOBUTTON)) {
-            // 8294426: NSEvent.nsToJavaModifiers returns 0 on M2 MacBooks if the event is generated
-            //  via tapping (not pressing) on a trackpad
-            //  (System Preferences -> Trackpad -> Tap to click must be turned on).
-            // So let's set the modifiers manually.
-            jmodifiers |= MouseEvent.getMaskForButton(jbuttonNumber);
+        if (jbuttonNumber > MouseEvent.NOBUTTON) {
+            if ( (jeventType == MouseEvent.MOUSE_PRESSED) || (Jbr5762Fix.isEnabled && (jeventType == MouseEvent.MOUSE_DRAGGED)) ) {
+                // 8294426: NSEvent.nsToJavaModifiers returns 0 on M2 MacBooks if the event is generated
+                //  via tapping (not pressing) on a trackpad
+                //  (System Preferences -> Trackpad -> Tap to click must be turned on).
+                // So let's set the modifiers manually.
+                //
+                // JBR-5762: enforce modifiers for the pressed button of MOUSE_DRAGGED events as well.
+                jmodifiers |= MouseEvent.getMaskForButton(jbuttonNumber);
+            }
         }
 
         boolean jpopupTrigger = NSEvent.isPopupTrigger(jmodifiers, jeventType);
+
+        if (jeventType == MouseEvent.MOUSE_ENTERED || jeventType == MouseEvent.MOUSE_EXITED) {
+            // JBR-7484: AppKit resets the cursor we set previously on entered/exit events, so we re-set it.
+            CCursorManager.getInstance().setCurrentCursor();
+        }
 
         eventNotifier.notifyMouseEvent(jeventType, System.currentTimeMillis(), jbuttonNumber,
                 x, y, absX, absY, jmodifiers, jclickCount,
@@ -97,11 +127,26 @@ final class CPlatformResponder {
     /**
      * Handles scroll events.
      */
-    void handleScrollEvent(final int x, final int y, final int absX,
+    void handleScrollEvent(int x, int y, final int absX,
                            final int absY, final int modifierFlags,
                            final double deltaX, final double deltaY,
                            final int scrollPhase) {
         int jmodifiers = NSEvent.nsToJavaModifiers(modifierFlags);
+
+        if (scrollPhase > NSEvent.SCROLL_PHASE_UNSUPPORTED) {
+            if (scrollPhase == NSEvent.SCROLL_PHASE_BEGAN) {
+                momentumStarted = false;
+            } else if (scrollPhase == NSEvent.SCROLL_PHASE_MOMENTUM_BEGAN) {
+                momentumStarted = true;
+                momentumX = x;
+                momentumY = y;
+                momentumModifiers = jmodifiers;
+            } else if (momentumStarted) {
+                x = momentumX;
+                y = momentumY;
+                jmodifiers = momentumModifiers;
+            }
+        }
         final boolean isShift = (jmodifiers & InputEvent.SHIFT_DOWN_MASK) != 0;
 
         int roundDeltaX = deltaAccumulatorX.getRoundedDelta(deltaX, scrollPhase);
@@ -134,8 +179,17 @@ final class CPlatformResponder {
 
     /**
      * Handles key events.
+     *
+     * @param eventType macOS event type ID: keyDown, keyUp or flagsChanged
+     * @param modifierFlags macOS modifier flags mask (NSEventModifierFlags)
+     * @param chars NSEvent's characters property
+     * @param actualChars If non-null, then this key should generate KEY_TYPED events
+     *                    corresponding to characters in this string. Only valid for keyDown events.
+     * @param keyCode macOS virtual key code of the key being pressed or released
+     * @param needsKeyTyped post KEY_TYPED events?
+     * @param needsKeyReleased post KEY_RELEASED events?
      */
-    void handleKeyEvent(int eventType, int modifierFlags, String chars, String charsIgnoringModifiers,
+    void handleKeyEvent(int eventType, int modifierFlags, String chars, String actualChars,
                         short keyCode, boolean needsKeyTyped, boolean needsKeyReleased) {
         boolean isFlagsChangedEvent =
             isNpapiCallback ? (eventType == CocoaConstants.NPCocoaEventFlagsChanged) :
@@ -143,13 +197,13 @@ final class CPlatformResponder {
 
         int jeventType = KeyEvent.KEY_PRESSED;
         int jkeyCode = KeyEvent.VK_UNDEFINED;
-        int jextendedkeyCode = -1;
         int jkeyLocation = KeyEvent.KEY_LOCATION_UNKNOWN;
-        boolean postsTyped = false;
         boolean spaceKeyTyped = false;
+        HashMap<String, Object> properties = new HashMap<>();
+
+        properties.put("RAW_KEYCODE", keyCode);
 
         char testChar = KeyEvent.CHAR_UNDEFINED;
-        boolean isDeadChar = (chars!= null && chars.length() == 0);
 
         if (isFlagsChangedEvent) {
             int[] in = new int[] {modifierFlags, keyCode};
@@ -160,61 +214,48 @@ final class CPlatformResponder {
             jkeyCode = out[0];
             jkeyLocation = out[1];
             jeventType = out[2];
+            properties.put("US_KEYCODE", jkeyCode);
+            properties.put("DEAD_KEYCODE", KeyEvent.VK_UNDEFINED);
+            properties.put("DEAD_KEYSTROKE", KeyEvent.VK_UNDEFINED);
+            properties.put("IS_TYPED", false);
+            properties.put("CHARACTERS", "");
         } else {
             if (chars != null && chars.length() > 0) {
-                testChar = chars.charAt(0);
+                // `chars` might contain more than one character, so why are we using the last one?
+                // It doesn't really matter actually! If the string contains more than one character,
+                // the only way that this character will be used is to construct the keyChar field of the KeyEvent object.
+                // That field is only guaranteed to be meaningful for KEY_TYPED events, so let's not overthink it.
+                // Please note: this character is NOT used to construct extended key codes, that happens
+                // inside the NSEvent.nsToJavaKeyInfo function.
+                testChar = chars.charAt(chars.length() - 1);
 
-                //Check if String chars contains SPACE character.
+                // Check if String chars contains SPACE character.
                 if (chars.trim().isEmpty()) {
                     spaceKeyTyped = true;
                 }
             }
 
-            char testCharIgnoringModifiers = charsIgnoringModifiers != null && charsIgnoringModifiers.length() > 0 ?
-                    charsIgnoringModifiers.charAt(0) : KeyEvent.CHAR_UNDEFINED;
-
-            int[] in = new int[] {testCharIgnoringModifiers, isDeadChar ? 1 : 0, modifierFlags, keyCode};
-            int[] out = new int[4]; // [jkeyCode, jkeyLocation, deadChar, extendedKeyCode]
-
-            postsTyped = NSEvent.nsToJavaKeyInfo(in, out);
-            if (!postsTyped) {
-                testChar = KeyEvent.CHAR_UNDEFINED;
-            }
-
-            if(isDeadChar){
-                testChar = (char) out[2];
-                if(testChar == 0){
-                    return;
-                }
-            }
-
-            // If Pinyin Simplified input method is selected, CAPS_LOCK key is supposed to switch
-            // input to latin letters.
-            // It is necessary to use testCharIgnoringModifiers instead of testChar for event
-            // generation in such case to avoid uppercase letters in text components.
-            LWCToolkit lwcToolkit = (LWCToolkit)Toolkit.getDefaultToolkit();
-            if ((lwcToolkit.getLockingKeyState(KeyEvent.VK_CAPS_LOCK) &&
-                    Locale.SIMPLIFIED_CHINESE.equals(lwcToolkit.getDefaultKeyboardLocale())) ||
-                (LWCToolkit.isLocaleUSInternationalPC(lwcToolkit.getDefaultKeyboardLocale()) &&
-                    LWCToolkit.isCharModifierKeyInUSInternationalPC(testChar) &&
-                    (testChar != testCharIgnoringModifiers))) {
-                testChar = testCharIgnoringModifiers;
-            }
+            int[] in = new int[] {keyCode, modifierFlags, KeyEventProcessing.useNationalLayouts ? 1 : 0, KeyEventProcessing.reportDeadKeysAsNormal ? 1 : 0};
+            int[] out = new int[5]; // [jkeyCode, jkeyLocation, usKeyCode, deadKeyCode, deadKeyComboCode]
+            NSEvent.nsToJavaKeyInfo(in, out);
 
             jkeyCode = out[0];
-            jextendedkeyCode = out[3];
             jkeyLocation = out[1];
             jeventType = isNpapiCallback ? NSEvent.npToJavaEventType(eventType) :
                                            NSEvent.nsToJavaEventType(eventType);
+
+            properties.put("US_KEYCODE", out[2]);
+            properties.put("DEAD_KEYCODE", out[3]);
+            if (chars != null && chars.isEmpty()) {
+                properties.put("DEAD_KEYSTROKE", out[4]);
+            } else {
+                properties.put("DEAD_KEYSTROKE", KeyEvent.VK_UNDEFINED);
+            }
+            properties.put("CHARACTERS", actualChars == null ? "" : actualChars);
         }
 
-        char javaChar = NSEvent.nsToJavaChar(testChar, modifierFlags, spaceKeyTyped);
-        // Some keys may generate a KEY_TYPED, but we can't determine
-        // what that character is. That's likely a bug, but for now we
-        // just check for CHAR_UNDEFINED.
-        if (javaChar == KeyEvent.CHAR_UNDEFINED) {
-            postsTyped = false;
-        }
+        char javaChar = (testChar == KeyEvent.CHAR_UNDEFINED) ? KeyEvent.CHAR_UNDEFINED :
+                NSEvent.nsToJavaChar(testChar, modifierFlags, spaceKeyTyped);
 
         int jmodifiers = NSEvent.nsToJavaModifiers(modifierFlags);
         long when = System.currentTimeMillis();
@@ -223,32 +264,33 @@ final class CPlatformResponder {
             lastKeyPressCode = jkeyCode;
         }
         eventNotifier.notifyKeyEvent(jeventType, when, jmodifiers,
-                jkeyCode, javaChar, jkeyLocation, jextendedkeyCode);
-
-        // Current browser may be sending input events, so don't
-        // post the KEY_TYPED here.
-        postsTyped &= needsKeyTyped;
+                jkeyCode, javaChar, jkeyLocation, properties);
 
         // That's the reaction on the PRESSED (not RELEASED) event as it comes to
         // appear in MacOSX.
         // Modifier keys (shift, etc) don't want to send TYPED events.
         // On the other hand we don't want to generate keyTyped events
         // for clipboard related shortcuts like Meta + [CVX]
-        if (jeventType == KeyEvent.KEY_PRESSED && postsTyped &&
+        if (jeventType == KeyEvent.KEY_PRESSED && needsKeyTyped && javaChar != KeyEvent.CHAR_UNDEFINED &&
                 (jmodifiers & KeyEvent.META_DOWN_MASK) == 0) {
-            // Enter and Space keys finish the input method processing,
-            // KEY_TYPED and KEY_RELEASED events for them are synthesized in handleInputEvent.
-            if (needsKeyReleased && (jkeyCode == KeyEvent.VK_ENTER || jkeyCode == KeyEvent.VK_SPACE)) {
-                return;
+            if (actualChars == null) {
+                // Either macOS didn't send us anything in insertText: to type,
+                // or this event was not generated in AWTView.m. Let's fall back to using javaChar
+                // since we still need to generate KEY_TYPED events, for instance for Ctrl+ combinations.
+                actualChars = String.valueOf(javaChar);
             }
-            eventNotifier.notifyKeyEvent(KeyEvent.KEY_TYPED, when, jmodifiers,
-                    KeyEvent.VK_UNDEFINED, javaChar,
-                    KeyEvent.KEY_LOCATION_UNKNOWN, jextendedkeyCode);
-            //If events come from Firefox, released events should also be generated.
+
+            for (char ch : actualChars.toCharArray()) {
+                eventNotifier.notifyKeyEvent(KeyEvent.KEY_TYPED, when, jmodifiers,
+                        KeyEvent.VK_UNDEFINED, ch,
+                        KeyEvent.KEY_LOCATION_UNKNOWN);
+            }
+
+            // If events come from Firefox, released events should also be generated.
             if (needsKeyReleased) {
                 eventNotifier.notifyKeyEvent(KeyEvent.KEY_RELEASED, when, jmodifiers,
                         jkeyCode, javaChar,
-                        KeyEvent.KEY_LOCATION_UNKNOWN, jextendedkeyCode);
+                        KeyEvent.KEY_LOCATION_UNKNOWN);
             }
         }
     }
@@ -262,13 +304,13 @@ final class CPlatformResponder {
                 eventNotifier.notifyKeyEvent(KeyEvent.KEY_TYPED,
                         System.currentTimeMillis(),
                         0, KeyEvent.VK_UNDEFINED, c,
-                        KeyEvent.KEY_LOCATION_UNKNOWN, -1);
+                        KeyEvent.KEY_LOCATION_UNKNOWN);
                 index++;
             }
             eventNotifier.notifyKeyEvent(KeyEvent.KEY_RELEASED,
                     System.currentTimeMillis(),
                     0, lastKeyPressCode, c,
-                    KeyEvent.KEY_LOCATION_UNKNOWN, -1);
+                    KeyEvent.KEY_LOCATION_UNKNOWN);
         }
     }
 
@@ -312,6 +354,21 @@ final class CPlatformResponder {
             }
 
             return roundDelta;
+        }
+    }
+
+    static class Jbr5762Fix {
+        static final boolean isEnabled;
+
+        static {
+            boolean isEnabledLocal = false;
+
+            try {
+                isEnabledLocal = Boolean.parseBoolean(System.getProperty("awt.mac.enforceMouseModifiersForMouseDragged", "true"));
+            } catch (Exception ignored) {
+            }
+
+            isEnabled = isEnabledLocal;
         }
     }
 }

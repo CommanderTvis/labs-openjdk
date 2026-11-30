@@ -50,6 +50,7 @@ import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.io.Serial;
 import java.io.Serializable;
+import java.security.PrivilegedAction;
 import java.util.Collections;
 import java.util.Enumeration;
 import java.util.Hashtable;
@@ -4250,6 +4251,18 @@ public class JTree extends JComponent implements Scrollable, Accessible
         return accessibleContext;
     }
 
+    private static final boolean EXCLUDE_ACCESSIBLE_CHILDREN_FROM_CLOSED_NODES;
+
+    static {
+        @SuppressWarnings("removal") boolean eaccn = java.security.AccessController.doPrivileged(new PrivilegedAction<Boolean>() {
+            @Override
+            public Boolean run() {
+                return Boolean.getBoolean("javax.swing.JTree.excludeAccessibleChildrenFromClosedNodes");
+            }
+        });
+        EXCLUDE_ACCESSIBLE_CHILDREN_FROM_CLOSED_NODES = eaccn;
+    }
+
     /**
      * This class implements accessibility support for the
      * <code>JTree</code> class.  It provides an implementation of the
@@ -4269,9 +4282,6 @@ public class JTree extends JComponent implements Scrollable, Accessible
             implements AccessibleSelection, TreeSelectionListener,
                        TreeModelListener, TreeExpansionListener  {
 
-        TreePath   leadSelectionPath;
-        Accessible leadSelectionAccessible;
-
         /**
          * Constructs {@code AccessibleJTree}
          */
@@ -4283,12 +4293,6 @@ public class JTree extends JComponent implements Scrollable, Accessible
             }
             JTree.this.addTreeExpansionListener(this);
             JTree.this.addTreeSelectionListener(this);
-            leadSelectionPath = JTree.this.getLeadSelectionPath();
-            leadSelectionAccessible = (leadSelectionPath != null)
-                    ? new AccessibleJTreeNode(JTree.this,
-                                              leadSelectionPath,
-                                              JTree.this)
-                    : null;
         }
 
         /**
@@ -4795,11 +4799,7 @@ public class JTree extends JComponent implements Scrollable, Accessible
                     return null;
                 } else {
                     Object childObj = treeModel.getChild(obj, i);
-                    Object[] objPath = path.getPath();
-                    Object[] objChildPath = new Object[objPath.length+1];
-                    java.lang.System.arraycopy(objPath, 0, objChildPath, 0, objPath.length);
-                    objChildPath[objChildPath.length-1] = childObj;
-                    return new TreePath(objChildPath);
+                    return path.pathByAddingChild(childObj);
                 }
             }
 
@@ -4990,19 +4990,21 @@ public class JTree extends JComponent implements Scrollable, Accessible
                 // someone wants to know, so we need to create our parent
                 // if we don't have one (hey, we're a talented kid!)
                 if (accessibleParent == null) {
-                    Object[] objPath = path.getPath();
-                    if (objPath.length > 1) {
-                        Object objParent = objPath[objPath.length-2];
+                    TreePath parentPath = path.getParentPath();
+                    if (parentPath != null) {
+                        Object objParent = parentPath.getLastPathComponent();
                         if (treeModel != null) {
                             index = treeModel.getIndexOfChild(objParent, obj);
                         }
-                        Object[] objParentPath = new Object[objPath.length-1];
-                        java.lang.System.arraycopy(objPath, 0, objParentPath,
-                                                   0, objPath.length-1);
-                        TreePath parentPath = new TreePath(objParentPath);
-                        accessibleParent = new AccessibleJTreeNode(tree,
-                                                                   parentPath,
-                                                                   null);
+                        // If the root is not visible and the parent is the root,
+                        // don't create an accessible node for it.
+                        if (!isRootVisible() && parentPath.getParentPath() == null) {
+                            accessibleParent = tree;
+                        } else {
+                            accessibleParent = new AccessibleJTreeNode(tree,
+                                                                       parentPath,
+                                                                       null);
+                        }
                         this.setAccessibleParent(accessibleParent);
                     } else if (treeModel != null) {
                         accessibleParent = tree; // we're the top!
@@ -5041,6 +5043,7 @@ public class JTree extends JComponent implements Scrollable, Accessible
              * @return the number of accessible children in the object.
              */
             public int getAccessibleChildrenCount() {
+                if (tree.isCollapsed(path) && EXCLUDE_ACCESSIBLE_CHILDREN_FROM_CLOSED_NODES) return 0; // skip children of collapsed node
                 // Tree nodes can't be so complex that they have
                 // two sets of children -> we're ignoring that case
                 return treeModel.getChildCount(obj);
@@ -5053,17 +5056,10 @@ public class JTree extends JComponent implements Scrollable, Accessible
              * @return the Accessible child of the object
              */
             public Accessible getAccessibleChild(int i) {
-                // Tree nodes can't be so complex that they have
-                // two sets of children -> we're ignoring that case
-                if (i < 0 || i >= getAccessibleChildrenCount()) {
+                TreePath childPath = getChildTreePath(i);
+                if (childPath == null) {
                     return null;
                 } else {
-                    Object childObj = treeModel.getChild(obj, i);
-                    Object[] objPath = path.getPath();
-                    Object[] objChildPath = new Object[objPath.length+1];
-                    java.lang.System.arraycopy(objPath, 0, objChildPath, 0, objPath.length);
-                    objChildPath[objChildPath.length-1] = childObj;
-                    TreePath childPath = new TreePath(objChildPath);
                     return new AccessibleJTreeNode(JTree.this, childPath, this);
                 }
             }

@@ -43,12 +43,13 @@
 
     // Input method data
     jobject fInputMethodLOCKABLE;
+    BOOL fInputMethodInteractionEnabled;
     BOOL fKeyEventsNeeded;
     BOOL fProcessingKeystroke;
+    NSString* actualCharacters;
 
     BOOL fEnablePressAndHold;
-    BOOL fInPressAndHold;
-    BOOL fPAHNeedsToSelect;
+    BOOL fIsPressAndHold;
 
     id cglLayer; // is a sublayer of view.layer
 
@@ -66,6 +67,7 @@
 
 // Input method-related events
 - (void)setInputMethod:(jobject)inputMethod;
-- (void)abandonInput;
+- (void)abandonInput:(jobject) component;
+- (void)enableImInteraction:(BOOL)enabled;
 
 @end

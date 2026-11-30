@@ -32,6 +32,7 @@ import java.awt.Graphics;
 import java.awt.GraphicsEnvironment;
 import java.awt.Window;
 
+import sun.awt.AWTAccessor;
 import sun.awt.ModalExclude;
 
 /**
@@ -217,7 +218,7 @@ public class Popup {
             // Generally not useful, bail.
             return null;
         }
-        return new HeavyWeightWindow(getParentWindow(owner));
+        return new HeavyWeightWindow(getParentWindow(owner), owner);
     }
 
     /**
@@ -234,7 +235,7 @@ public class Popup {
      */
     @SuppressWarnings("serial") // Superclass is not serializable across versions
     static class HeavyWeightWindow extends JWindow implements ModalExclude {
-        HeavyWeightWindow(Window parent) {
+        HeavyWeightWindow(Window parent, Component target) {
             super(parent);
             setFocusableWindowState(false);
             setType(Window.Type.POPUP);

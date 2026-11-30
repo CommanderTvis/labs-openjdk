@@ -44,8 +44,6 @@ extern "C" {
 jobject CreateLocaleObject(JNIEnv *env, const char * name);
 HKL getDefaultKeyboardLayout();
 
-extern BOOL g_bUserHasChangedInputLang;
-
 /*
  * Class:     sun_awt_windows_WInputMethod
  * Method:    createNativeContext
@@ -292,10 +290,6 @@ JNIEXPORT jobject JNICALL Java_sun_awt_windows_WInputMethod_getNativeLocale
 
     const char * javaLocaleName = getJavaIDFromLangID(AwtComponent::GetInputLanguage());
     if (javaLocaleName != NULL) {
-        // Now WInputMethod.currentLocale and AwtComponent::m_idLang are get sync'ed,
-        // so we can reset this flag.
-        g_bUserHasChangedInputLang = FALSE;
-
         jobject ret = CreateLocaleObject(env, javaLocaleName);
         free((void *)javaLocaleName);
         return ret;
@@ -309,10 +303,10 @@ JNIEXPORT jobject JNICALL Java_sun_awt_windows_WInputMethod_getNativeLocale
 /*
  * Class:     sun_awt_windows_WInputMethod
  * Method:    setNativeLocale
- * Signature: (Ljava/lang/String;Z)Z
+ * Signature: (Ljava/lang/String;)Z
  */
 JNIEXPORT jboolean JNICALL Java_sun_awt_windows_WInputMethod_setNativeLocale
-  (JNIEnv *env, jclass cls, jstring localeString, jboolean onActivate)
+  (JNIEnv *env, jclass cls, jstring localeString)
 {
     TRY;
 
@@ -353,7 +347,7 @@ JNIEXPORT jboolean JNICALL Java_sun_awt_windows_WInputMethod_setNativeLocale
         if (supported != NULL) {
             if (strcmp(supported, requested) == 0) {
                 // use special message to call ActivateKeyboardLayout() in main thread.
-                if (AwtToolkit::GetInstance().SendMessage(WM_AWT_ACTIVATEKEYBOARDLAYOUT, (WPARAM)onActivate, (LPARAM)hKLList[i])) {
+                if (AwtToolkit::GetInstance().SendMessage(WM_AWT_ACTIVATEKEYBOARDLAYOUT, 0, (LPARAM)hKLList[i])) {
                     //also need to change the same keyboard layout for the Java AWT-EventQueue thread
                     AwtToolkit::activateKeyboardLayout(hKLList[i]);
                     retValue = JNI_TRUE;
@@ -413,7 +407,7 @@ JNIEXPORT void JNICALL Java_sun_awt_windows_WInputMethod_setStatusWindowVisible
  * Signature: (Lsun/awt/windows/WComponentPeer;II)V
  */
 JNIEXPORT void JNICALL Java_sun_awt_windows_WInputMethod_openCandidateWindow
-  (JNIEnv *env, jobject self, jobject peer, jint x, jint y)
+  (JNIEnv *env, jobject self, jobject peer, jint caretLeftX, jint caretTopY, jint caretRightX, jint caretBottomY)
 {
     TRY;
 
@@ -421,19 +415,26 @@ JNIEXPORT void JNICALL Java_sun_awt_windows_WInputMethod_openCandidateWindow
     JNI_CHECK_PEER_RETURN(peer);
 
     jobject peerGlobalRef = env->NewGlobalRef(peer);
+    if (peerGlobalRef == nullptr) {
+        return;
+    }
 
-    // WARNING! MAKELONG macro treats the given values as unsigned.
-    //   This may lead to some bugs in multiscreen configurations, as
-    //   coordinates can be negative numbers. So, while handling
-    //   WM_AWT_OPENCANDIDATEWINDOW message in AwtToolkit, we should
-    //   carefully extract right x and y values using GET_X_LPARAM and
-    //   GET_Y_LPARAM, not LOWORD and HIWORD
-    // See CR 4805862, AwtToolkit::WndProc
+    // it'd be better to replace the static_cast with a placement new, but it's broken
+    //   in debug builds because the "new" expression is redefined as a macro
+    ::RECT* const caretRect = static_cast<::RECT*>( safe_Malloc(sizeof(::RECT)) );
+    // safe_Malloc throws an std::bad_alloc if fails, so we don't need to add a nullptr check here
+    *caretRect = ::RECT{ caretLeftX, caretTopY, caretRightX, caretBottomY };
 
-    // use special message to open candidate window in main thread.
-    AwtToolkit::GetInstance().InvokeInputMethodFunction(WM_AWT_OPENCANDIDATEWINDOW,
-                                          (WPARAM)peerGlobalRef, MAKELONG(x, y));
-    // global ref is deleted in message handler
+    // use a special message to open a candidate window in main thread.
+    static_assert( sizeof(peerGlobalRef) <= sizeof(WPARAM), "peerGlobalRef may not fit into WPARAM type" );
+    static_assert( sizeof(caretRect) <= sizeof(LPARAM), "caretRect may not fit into LPARAM type" );
+    AwtToolkit::GetInstance().InvokeInputMethodFunction(
+        WM_AWT_OPENCANDIDATEWINDOW,
+        reinterpret_cast<WPARAM>(peerGlobalRef),
+        reinterpret_cast<LPARAM>(caretRect)
+    );
+
+    // peerGlobalRef and caretRect are deleted in the message handler (AwtToolkit::WndProc)
 
     CATCH_BAD_ALLOC;
 }

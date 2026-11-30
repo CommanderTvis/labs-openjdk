@@ -37,8 +37,11 @@ import sun.java2d.DisposerRecord;
 import java.awt.geom.Point2D;
 import java.lang.foreign.MemorySegment;
 import java.lang.ref.SoftReference;
+import java.util.Arrays;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.WeakHashMap;
+import java.util.stream.Collectors;
 
 /*
  * different ways to do this
@@ -155,7 +158,7 @@ public final class SunLayoutEngine implements LayoutEngine, LayoutEngineFactory 
     private static final WeakHashMap<Font2D, FaceRef> facePtr =
             new WeakHashMap<>();
 
-    private long getFacePtr(Font2D font2D) {
+    private static long getFacePtr(Font2D font2D) {
         FaceRef ref;
         synchronized (facePtr) {
             ref = facePtr.computeIfAbsent(font2D, FaceRef::new);
@@ -170,8 +173,14 @@ public final class SunLayoutEngine implements LayoutEngine, LayoutEngineFactory 
 
     }
 
-    public void layout(FontStrikeDesc desc, float[] mat, float ptSize, int gmask,
-                       int baseIndex, TextRecord tr, int typo_flags,
+    public static Set<String> getAvailableFeatures(Font2D font) {
+        long pFace = getFacePtr(font);
+        return (pFace != 0) ? Arrays.stream(getFeatures(pFace)).filter(elem -> elem != null).collect(Collectors.toSet())
+                : Set.of();
+    }
+
+    public void layout(FontStrikeDesc desc, float[] mat, float ptSize, int slot, int slotShift,
+                       int baseIndex, TextRecord tr, boolean ltrDirection, String[] features,
                        Point2D.Float pt, GVData data) {
 
         Font2D font = key.font();
@@ -182,15 +191,17 @@ public final class SunLayoutEngine implements LayoutEngine, LayoutEngineFactory 
                 HBShaper.shape(font, strike, ptSize, mat, face,
                         tr.text, data, key.script(),
                         tr.start, tr.limit, baseIndex, pt,
-                        typo_flags, gmask);
+                        ltrDirection, String.join(";", features),
+                        slot, slotShift);
             }
         } else {
             long pFace = getFacePtr(font);
             if (pFace != 0) {
-                shape(font, strike, ptSize, mat, pFace,
-                    tr.text, data, key.script(),
-                    tr.start, tr.limit, baseIndex, pt,
-                    typo_flags, gmask);
+                SunLayoutEngine.shape(font, strike, ptSize, mat, pFace,
+                        tr.text, data, key.script(),
+                        tr.start, tr.limit, baseIndex, pt,
+                        ltrDirection, String.join(";", features),
+                        slot, slotShift);
             }
         }
     }
@@ -201,7 +212,8 @@ public final class SunLayoutEngine implements LayoutEngine, LayoutEngineFactory 
               long pFace,
               char[] chars, GVData data,
               int script, int offset, int limit,
-              int baseIndex, Point2D.Float pt, int typo_flags, int slot);
+              int baseIndex, Point2D.Float pt, boolean ltrDirection, String features,
+              int slot, int slotShift);
 
     private static native long createFace(Font2D font,
                                           long platformNativeFontPtr);
@@ -233,4 +245,6 @@ public final class SunLayoutEngine implements LayoutEngine, LayoutEngineFactory 
             disposeFace(facePtr);
         }
     }
+
+    private static native String[] getFeatures(long pFace);
 }

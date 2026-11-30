@@ -164,8 +164,8 @@ public abstract class FontScaler implements DisposerRecord {
                                          float x, float y)
                 throws FontScalerException;
 
-    abstract GeneralPath getGlyphVectorOutline(long pScalerContext, int[] glyphs,
-                                               int numGlyphs, float x, float y)
+    abstract GlyphRenderData getGlyphRenderData(long pScalerContext, int glyphCode,
+                                                float x, float y)
                 throws FontScalerException;
 
     /* Used by Java2D disposer to ensure native resources are released.

@@ -206,8 +206,9 @@ public final class XPopupMenuPeer extends XMenuWindow implements PopupMenuPeer {
      * @param windowSize the desired size of menu's window
      */
     protected Rectangle getWindowBounds(Point origin, Dimension windowSize) {
+        updateCurrentGraphicsConfiguration();
         Rectangle globalBounds = new Rectangle(origin.x, origin.y, 0, 0);
-        Rectangle screenBounds = getCurrentGraphicsConfiguration().getBounds();
+        Rectangle screenBounds = graphicsConfig.getBounds();
         Rectangle res;
         res = fitWindowRight(globalBounds, windowSize, screenBounds);
         if (res != null) {
@@ -325,30 +326,6 @@ public final class XPopupMenuPeer extends XMenuWindow implements PopupMenuPeer {
     @Override
     void ungrabInputImpl() {
         hide();
-    }
-
-    /************************************************
-     *
-     * Overridden XWindow keyboard processing
-     *
-     ************************************************/
-
-    /*
-     * In previous version keys were handled in handleKeyPress.
-     * Now we override this function do disable F10 explicit
-     * processing. All processing is done using KeyEvent.
-     */
-    @Override
-    public void handleKeyPress(XEvent xev) {
-        XKeyEvent xkey = xev.get_xkey();
-        if (log.isLoggable(PlatformLogger.Level.FINE)) {
-            log.fine(xkey.toString());
-        }
-        if (isEventDisabled(xev)) {
-            return;
-        }
-        final Component currentSource = getEventSource();
-        handleKeyPress(xkey);
     }
 
 }

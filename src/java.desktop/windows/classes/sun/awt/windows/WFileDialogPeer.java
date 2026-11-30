@@ -69,6 +69,11 @@ final class WFileDialogPeer extends WWindowPeer implements FileDialogPeer {
     }
 
     @Override
+    public void updateGC() {
+        // nop
+    }
+
+    @Override
     void create(WComponentPeer parent) {
         this.parent = parent;
     }
@@ -88,6 +93,10 @@ final class WFileDialogPeer extends WWindowPeer implements FileDialogPeer {
     protected void disposeImpl() {
         WToolkit.targetDisposedPeer(target, this);
         _dispose();
+    }
+
+    private static boolean useCommonItemDialog() {
+        return Boolean.getBoolean("sun.awt.windows.useCommonItemDialog");
     }
 
     private native void _show();

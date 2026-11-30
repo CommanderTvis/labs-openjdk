@@ -168,10 +168,6 @@ final class WInputMethod extends InputMethodAdapter
 
     @Override
     public boolean setLocale(Locale lang) {
-        return setLocale(lang, false);
-    }
-
-    private boolean setLocale(Locale lang, boolean onActivate) {
         Locale[] available = WInputMethodDescriptor.getAvailableLocalesInternal();
         for (int i = 0; i < available.length; i++) {
             Locale locale = available[i];
@@ -180,7 +176,7 @@ final class WInputMethod extends InputMethodAdapter
                     locale.equals(Locale.JAPAN) && lang.equals(Locale.JAPANESE) ||
                     locale.equals(Locale.KOREA) && lang.equals(Locale.KOREAN)) {
                 if (isActive) {
-                    setNativeLocale(locale.toLanguageTag(), onActivate);
+                    setNativeLocale(locale.toLanguageTag());
                 }
                 currentLocale = locale;
                 return true;
@@ -320,13 +316,6 @@ final class WInputMethod extends InputMethodAdapter
         }
         isActive = true;
 
-        // Sync currentLocale with the Windows keyboard layout which could be changed
-        // while the component was inactive.
-        getLocale();
-        if (currentLocale != null) {
-            setLocale(currentLocale, true);
-        }
-
         // Compare IM's composition string with Java's composition string
         if (hasCompositionString && !isCompositionStringAvailable(context)) {
             endCompositionNative(context, DISCARD_INPUT);
@@ -352,10 +341,6 @@ final class WInputMethod extends InputMethodAdapter
     @Override
     public void deactivate(boolean isTemporary)
     {
-        // Sync currentLocale with the Windows keyboard layout which might be changed
-        // by hot key
-        getLocale();
-
         // Delay calling disableNativeIME until activate is called and the newly
         // focused component has a different peer as the last focused component.
         if (awtFocussedComponentPeer != null) {
@@ -450,6 +435,7 @@ final class WInputMethod extends InputMethodAdapter
         endCompositionNative(context, DISCARD_INPUT);
         awtFocussedComponent = null;
         awtFocussedComponentPeer = null;
+        stopListening();
     }
 
     /**
@@ -608,27 +594,35 @@ final class WInputMethod extends InputMethodAdapter
         Runnable r = new Runnable() {
             @Override
             public void run() {
-                int x = 0;
-                int y = 0;
                 Component client = getClientComponent();
+                Rectangle caretRect = null;
 
                 if (client != null) {
                     if (!client.isShowing()) {
                         return;
                     }
+
                     if (haveActiveClient()) {
-                            Rectangle rc = inputContext.getTextLocation(TextHitInfo.leading(0));
-                            x = rc.x;
-                            y = rc.y + rc.height;
-                    } else {
-                            Point pt = client.getLocationOnScreen();
-                            Dimension size = client.getSize();
-                            x = pt.x;
-                            y = pt.y + size.height;
+                        caretRect = inputContext.getTextLocation(TextHitInfo.leading(0));
+                    }
+                    if (caretRect == null) {
+                        Point pt = client.getLocationOnScreen();
+                        Dimension size = client.getSize();
+                        caretRect = new Rectangle(pt, size);
                     }
                 }
 
-                openCandidateWindow(awtFocussedComponentPeer, x, y);
+                if (caretRect == null) {
+                    openCandidateWindow(awtFocussedComponentPeer, 0, 0, 0, 0);
+                } else {
+                    openCandidateWindow(
+                        awtFocussedComponentPeer,
+                        caretRect.x,
+                        caretRect.y,
+                        caretRect.x + caretRect.width - ( (caretRect.width > 0) ? 1 : 0),
+                        caretRect.y + caretRect.height - ( (caretRect.height > 0) ? 1 : 0)
+                    );
+                }
             }
         };
         WToolkit.postEvent(WToolkit.targetToAppContext(source),
@@ -671,7 +665,7 @@ final class WInputMethod extends InputMethodAdapter
     private native void setStatusWindowVisible(WComponentPeer peer, boolean visible);
     private native String getNativeIMMDescription();
     static native Locale getNativeLocale();
-    static native boolean setNativeLocale(String localeName, boolean onActivate);
-    private native void openCandidateWindow(WComponentPeer peer, int x, int y);
+    static native boolean setNativeLocale(String localeName);
+    private native void openCandidateWindow(WComponentPeer peer, int caretLeftX, int caretTopY, int caretRightX, int caretBottomY);
     private native boolean isCompositionStringAvailable(int context);
 }

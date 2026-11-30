@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2011, 2019, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2011–2026, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -25,14 +25,15 @@
 
 package sun.java2d.opengl;
 
-import java.awt.GraphicsConfiguration;
 import sun.awt.CGraphicsConfig;
 import sun.java2d.NullSurfaceData;
 import sun.lwawt.LWWindowPeer;
 import sun.java2d.SurfaceData;
 import sun.lwawt.macosx.CFLayer;
+import sun.util.logging.PlatformLogger;
 
 public class CGLLayer extends CFLayer {
+    private static final PlatformLogger logger = PlatformLogger.getLogger(CGLLayer.class.getName());
 
     private native long nativeCreateLayer();
     private static native void nativeSetScale(long layerPtr, double scale);
@@ -46,9 +47,17 @@ public class CGLLayer extends CFLayer {
 
         setPtr(nativeCreateLayer());
         this.peer = peer;
+
+        CGraphicsConfig gc = (CGraphicsConfig)getGraphicsConfiguration();
+        if (logger.isLoggable(PlatformLogger.Level.FINE)) {
+            logger.fine("device = " + (gc != null ? gc.getDevice() : "null"));
+        }
+        if (gc != null) {
+            setScale(gc.getDevice().getScaleFactor());
+        }
     }
 
-    public SurfaceData replaceSurfaceData() {
+    public SurfaceData replaceSurfaceData(int scale) {
         if (getBounds().isEmpty()) {
             surfaceData = NullSurfaceData.theInstance;
             return surfaceData;
@@ -57,8 +66,15 @@ public class CGLLayer extends CFLayer {
         // the layer redirects all painting to the buffer's graphics
         // and blits the buffer to the layer surface (in drawInCGLContext callback)
         CGraphicsConfig gc = (CGraphicsConfig)getGraphicsConfiguration();
+        if (gc == null) {
+            surfaceData = NullSurfaceData.theInstance;
+            return surfaceData;
+        }
         surfaceData = gc.createSurfaceData(this);
-        setScale(gc.getDevice().getScaleFactor());
+        if (scale <= 0) {
+            scale = gc.getDevice().getScaleFactor();
+        }
+        setScale(scale);
         // the layer holds a reference to the buffer, which in
         // turn has a reference back to this layer
         if (surfaceData instanceof CGLSurfaceData) {
@@ -90,8 +106,12 @@ public class CGLLayer extends CFLayer {
         super.dispose();
     }
 
-    private void setScale(final int _scale) {
+    private void setScale(int _scale) {
         if (scale != _scale) {
+            if (logger.isLoggable(PlatformLogger.Level.FINE)) {
+                CGraphicsConfig gc = (CGraphicsConfig)getGraphicsConfiguration();
+                logger.fine("current scale = " + scale + ", new scale = " + _scale + " (device = " + (gc != null ? gc.getDevice() : "null") + ")");
+            }
             scale = _scale;
             execute(ptr -> nativeSetScale(ptr, scale));
         }
@@ -107,7 +127,7 @@ public class CGLLayer extends CFLayer {
         OGLRenderQueue rq = OGLRenderQueue.getInstance();
         rq.lock();
         try {
-            execute(ptr -> blitTexture(ptr));
+            blitTexture(getPointer());
         } finally {
             rq.unlock();
         }

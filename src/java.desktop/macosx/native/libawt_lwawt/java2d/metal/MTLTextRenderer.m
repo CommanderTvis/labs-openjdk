@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019, 2021, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2019, 2025, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -67,19 +67,6 @@ typedef enum {
 static GlyphMode glyphMode = MODE_NOT_INITED;
 
 /**
- * There are two separate glyph caches: for AA and for LCD.
- * Once one of them is initialized as either GRAY or LCD, it
- * stays in that mode for the duration of the application.  It should
- * be safe to use this one glyph cache for all screens in a multimon
- * environment, since the glyph cache texture is shared between all contexts,
- * and (in theory) Metal drivers should be smart enough to manage that
- * texture across all screens.
- */
-
-static MTLGlyphCacheInfo *glyphCacheLCD = NULL;
-static MTLGlyphCacheInfo *glyphCacheAA = NULL;
-
-/**
  * This value tracks the previous LCD rgbOrder setting, so if the rgbOrder
  * value has changed since the last time, it indicates that we need to
  * invalidate the cache, which may already store glyph images in the reverse
@@ -98,7 +85,6 @@ static jboolean lastRGBOrder = JNI_TRUE;
 
 static struct TxtVertex txtVertices[6];
 static jint vertexCacheIndex = 0;
-static id<MTLRenderCommandEncoder> lcdCacheEncoder = nil;
 
 #define LCD_ADD_VERTEX(TX, TY, DX, DY, DZ) \
     do { \
@@ -119,6 +105,11 @@ static id<MTLRenderCommandEncoder> lcdCacheEncoder = nil;
         LCD_ADD_VERTEX(TX1, TY1, DX1, DY1, 0); \
     } while (0)
 
+static void MTLTR_SyncFlushGlyphVertexCache(MTLContext *mtlc) {
+    MTLVertexCache_FlushGlyphVertexCache(mtlc);
+    [mtlc commitCommandBuffer:YES display:NO];
+}
+
 /**
  * Initializes the one glyph cache (texture and data structure).
  * If lcdCache is JNI_TRUE, the texture will contain RGB data,
@@ -126,52 +117,48 @@ static id<MTLRenderCommandEncoder> lcdCacheEncoder = nil;
  * as intensity values.
  */
 static jboolean
-MTLTR_InitGlyphCache(MTLContext *mtlc, jboolean lcdCache)
+MTLTR_ValidateGlyphCache(MTLContext *mtlc, BMTLSDOps *dstOps, jboolean lcdCache)
 {
     J2dTraceLn(J2D_TRACE_INFO, "MTLTR_InitGlyphCache");
-    // TODO : Need to verify RGB order in case of LCD
-    MTLPixelFormat pixelFormat =
-        lcdCache ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatA8Unorm;
-
-    MTLGlyphCacheInfo *gcinfo;
     // init glyph cache data structure
-    gcinfo = MTLGlyphCache_Init(MTLTR_CACHE_WIDTH,
-                                MTLTR_CACHE_HEIGHT,
-                                MTLTR_CACHE_CELL_WIDTH,
-                                MTLTR_CACHE_CELL_HEIGHT,
-                                MTLVertexCache_FlushGlyphVertexCache);
-
-    if (gcinfo == NULL) {
+    MTLGlyphCache* glyphCache = (lcdCache)?mtlc.glyphCacheLCD:mtlc.glyphCacheAA;
+    if (glyphCache.cacheInfo == NULL && ![glyphCache glyphCacheInitWidth:MTLTR_CACHE_WIDTH
+                                  height:MTLTR_CACHE_HEIGHT
+                               cellWidth:MTLTR_CACHE_CELL_WIDTH
+                              cellHeight:MTLTR_CACHE_CELL_HEIGHT
+                             pixelFormat:(lcdCache)?MTLPixelFormatBGRA8Unorm:MTLPixelFormatA8Unorm
+                                    func:MTLTR_SyncFlushGlyphVertexCache])
+    {
         J2dRlsTraceLn(J2D_TRACE_ERROR,
                       "MTLTR_InitGlyphCache: could not init MTL glyph cache");
         return JNI_FALSE;
     }
-
-    MTLTextureDescriptor *textureDescriptor =
-        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pixelFormat
-                                                            width:MTLTR_CACHE_WIDTH
-                                                            height:MTLTR_CACHE_HEIGHT
-                                                            mipmapped:NO];
-
-    gcinfo->texture = [mtlc.device newTextureWithDescriptor:textureDescriptor];
-
-    if (lcdCache) {
-        glyphCacheLCD = gcinfo;
-    } else {
-        glyphCacheAA = gcinfo;
-    }
-
+    glyphCache.cacheInfo->encoder = (lcdCache)?
+            [mtlc.encoderManager getLCDEncoder:dstOps->pTexture isSrcOpaque:YES isDstOpaque:YES]:
+            [mtlc.encoderManager getTextEncoder:dstOps isSrcOpaque:NO gammaCorrection:YES];
     return JNI_TRUE;
 }
 
-id<MTLTexture>
-MTLTR_GetGlyphCacheTexture()
+void
+MTLTR_EnableGlyphVertexCache(MTLContext *mtlc, BMTLSDOps *dstOps)
 {
-    J2dTraceLn(J2D_TRACE_INFO, "MTLTR_GetGlyphCacheTexture");
-    if (glyphCacheAA != NULL) {
-        return glyphCacheAA->texture;
+    J2dTraceLn(J2D_TRACE_INFO, "MTLTR_EnableGlyphVertexCache");
+
+    if (!MTLVertexCache_InitVertexCache()) {
+        return;
     }
-    return NULL;
+
+    if (!MTLTR_ValidateGlyphCache(mtlc, dstOps, JNI_FALSE)) {
+        return;
+    }
+}
+
+void
+MTLTR_DisableGlyphVertexCache(MTLContext *mtlc)
+{
+    J2dTraceLn(J2D_TRACE_INFO, "MTLTR_DisableGlyphVertexCache");
+    MTLVertexCache_FlushGlyphVertexCache(mtlc);
+    MTLVertexCache_FreeVertexCache();
 }
 
 /**
@@ -180,37 +167,35 @@ MTLTR_GetGlyphCacheTexture()
  */
 static void
 MTLTR_AddToGlyphCache(GlyphInfo *glyph, MTLContext *mtlc,
-                      jboolean lcdCache)
+                      BMTLSDOps *dstOps, jboolean lcdCache, jint subimage)
 {
     MTLCacheCellInfo *ccinfo;
-    MTLGlyphCacheInfo *gcinfo;
+    MTLGlyphCache* gc;
     jint w = glyph->width;
     jint h = glyph->height;
 
     J2dTraceLn(J2D_TRACE_INFO, "MTLTR_AddToGlyphCache");
     if (!lcdCache) {
-        gcinfo = glyphCacheAA;
+        gc = mtlc.glyphCacheAA;
     } else {
-        gcinfo = glyphCacheLCD;
+        gc = mtlc.glyphCacheLCD;
     }
 
-    if ((gcinfo == NULL) || (glyph->image == NULL)) {
+    if ((gc.cacheInfo == NULL) || (glyph->image == NULL)) {
         return;
     }
 
-    bool isCacheFull = MTLGlyphCache_IsCacheFull(gcinfo, glyph);
-    if (isCacheFull) {
-        MTLGlyphCache_Free(gcinfo);
-        if (!lcdCache) {
-            MTLTR_InitGlyphCache(mtlc, JNI_FALSE);
-            gcinfo = glyphCacheAA;
+    if ([gc isCacheFull:glyph]) {
+        if (lcdCache) {
+            [mtlc.glyphCacheLCD free];
+            MTLTR_ValidateGlyphCache(mtlc, dstOps, lcdCache);
         } else {
-            MTLTR_InitGlyphCache(mtlc, JNI_TRUE);
-            gcinfo = glyphCacheLCD;
+            MTLTR_DisableGlyphVertexCache(mtlc);
+            [mtlc.glyphCacheAA free];
+            MTLTR_EnableGlyphVertexCache(mtlc, dstOps);
         }
     }
-    MTLGlyphCache_AddGlyph(gcinfo, glyph);
-    ccinfo = (MTLCacheCellInfo *) glyph->cellInfo;
+    ccinfo = [gc addGlyph:glyph];
 
     if (ccinfo != NULL) {
         // store glyph image in texture cell
@@ -219,10 +204,12 @@ MTLTR_AddToGlyphCache(GlyphInfo *glyph, MTLContext *mtlc,
                 {w, h, 1}
         };
         if (!lcdCache) {
+            ccinfo->glyphSubimage = subimage;
             NSUInteger bytesPerRow = 1 * w;
-            [gcinfo->texture replaceRegion:region
+            [gc.cacheInfo->texture replaceRegion:region
                              mipmapLevel:0
-                             withBytes:glyph->image
+                             withBytes:glyph->image +
+                                       (glyph->rowBytes * glyph->height) * subimage
                              bytesPerRow:bytesPerRow];
         } else {
             unsigned int imageBytes = w * h * 4;
@@ -239,7 +226,7 @@ MTLTR_AddToGlyphCache(GlyphInfo *glyph, MTLContext *mtlc,
             }
 
             NSUInteger bytesPerRow = 4 * w;
-            [gcinfo->texture replaceRegion:region
+            [gc.cacheInfo->texture replaceRegion:region
                              mipmapLevel:0
                              withBytes:imageData
                              bytesPerRow:bytesPerRow];
@@ -263,8 +250,8 @@ MTLTR_SetLCDContrast(MTLContext *mtlc,
     jfloat clr[4];
     jint col = cPaint.color;
 
-    J2dTraceLn2(J2D_TRACE_INFO, "primary color %x, contrast %d", col, contrast);
-    J2dTraceLn2(J2D_TRACE_INFO, "gamma %f, invgamma %f", gamma, invgamma);
+    J2dTraceLn(J2D_TRACE_INFO, "primary color %x, contrast %d", col, contrast);
+    J2dTraceLn(J2D_TRACE_INFO, "gamma %f, invgamma %f", gamma, invgamma);
 
     clr[0] = ((col >> 16) & 0xFF)/255.0f;
     clr[1] = ((col >> 8) & 0xFF)/255.0f;
@@ -283,47 +270,6 @@ MTLTR_SetLCDContrast(MTLContext *mtlc,
     return JNI_TRUE;
 }
 
-void
-MTLTR_EnableGlyphVertexCache(MTLContext *mtlc, BMTLSDOps *dstOps)
-{
-J2dTraceLn(J2D_TRACE_INFO, "MTLTR_EnableGlyphVertexCache");
-
-    if (!MTLVertexCache_InitVertexCache()) {
-        return;
-    }
-
-    if (glyphCacheAA == NULL) {
-        if (!MTLTR_InitGlyphCache(mtlc, JNI_FALSE)) {
-            return;
-        }
-    }
-    MTLVertexCache_CreateSamplingEncoder(mtlc, dstOps);
-}
-
-void
-MTLTR_DisableGlyphVertexCache(MTLContext *mtlc)
-{
-    J2dTraceLn(J2D_TRACE_INFO, "MTLTR_DisableGlyphVertexCache");
-    MTLVertexCache_FlushGlyphVertexCache();
-    MTLVertexCache_FreeVertexCache();
-}
-
-void MTLTR_FreeGlyphCaches() {
-    J2dTraceLn(J2D_TRACE_INFO, "MTLTR_FreeGlyphCaches : freeing glyph caches.");
-
-    if (glyphCacheAA != NULL) {
-        [glyphCacheAA->texture release];
-        MTLGlyphCache_Free(glyphCacheAA);
-        glyphCacheAA = NULL;
-    }
-
-    if (glyphCacheLCD != NULL) {
-        [glyphCacheLCD->texture release];
-        MTLGlyphCache_Free(glyphCacheLCD);
-        glyphCacheLCD = NULL;
-    }
-}
-
 static MTLPaint* storedPaint = nil;
 
 static void EnableColorGlyphPainting(MTLContext *mtlc) {
@@ -338,10 +284,9 @@ static void DisableColorGlyphPainting(MTLContext *mtlc) {
 }
 
 static jboolean
-MTLTR_DrawGrayscaleGlyphViaCache(MTLContext *mtlc,
-                                 GlyphInfo *ginfo, jint x, jint y, BMTLSDOps *dstOps)
+MTLTR_DrawGrayscaleGlyphViaCache(MTLContext *mtlc, GlyphInfo *ginfo,
+                                 jint x, jint y, BMTLSDOps *dstOps, jint subimage)
 {
-    MTLCacheCellInfo *cell;
     jfloat x1, y1, x2, y2;
 
     if (glyphMode != MODE_USE_CACHE_GRAY) {
@@ -349,7 +294,6 @@ MTLTR_DrawGrayscaleGlyphViaCache(MTLContext *mtlc,
             MTLVertexCache_DisableMaskCache(mtlc);
         } else if (glyphMode == MODE_USE_CACHE_LCD) {
             [mtlc.encoderManager endEncoder];
-            lcdCacheEncoder = nil;
         } else if (glyphMode == MODE_NO_CACHE_COLOR) {
             DisableColorGlyphPainting(mtlc);
         }
@@ -357,17 +301,43 @@ MTLTR_DrawGrayscaleGlyphViaCache(MTLContext *mtlc,
         glyphMode = MODE_USE_CACHE_GRAY;
     }
 
-    if (ginfo->cellInfo == NULL) {
+    MTLCacheCellInfo *cell;
+    int rx = ginfo->subpixelResolutionX;
+    int ry = ginfo->subpixelResolutionY;
+    if (subimage == 0 && ((rx == 1 && ry == 1) || rx <= 0 || ry <= 0)) {
+        // Subpixel rendering disabled, there must be only one cell info
+        cell = (MTLCacheCellInfo *) (ginfo->cellInfo);
+    } else {
+        // Subpixel rendering enabled, find subimage in cell list
+        cell = NULL;
+        MTLCacheCellInfo *c = (MTLCacheCellInfo *) (ginfo->cellInfo);
+        while (c != NULL) {
+            if (c->glyphSubimage == subimage) {
+                cell = c;
+                break;
+            }
+            c = c->nextGCI;
+        }
+    }
+
+
+    if (cell == NULL || cell->cacheInfo->mtlc != mtlc) {
+        if (cell != NULL) {
+            MTLGlyphCache_RemoveCellInfo(cell->glyphInfo, cell);
+        }
         // attempt to add glyph to accelerated glyph cache
-        MTLTR_AddToGlyphCache(ginfo, mtlc, JNI_FALSE);
+        MTLTR_AddToGlyphCache(ginfo, mtlc, dstOps, JNI_FALSE, subimage);
 
         if (ginfo->cellInfo == NULL) {
             // we'll just no-op in the rare case that the cell is NULL
             return JNI_TRUE;
         }
+        // Our image, added to cache will be the first, so we take it.
+        // If for whatever reason we failed to add it to our cache,
+        // take first cell anyway, it's still better to render glyph
+        // image with wrong subpixel offset than render nothing.
+        cell = (MTLCacheCellInfo *) (ginfo->cellInfo);
     }
-
-    cell = (MTLCacheCellInfo *) (ginfo->cellInfo);
     cell->timesRendered++;
 
     x1 = (jfloat)x;
@@ -388,7 +358,7 @@ MTLTR_DrawLCDGlyphViaCache(MTLContext *mtlc, BMTLSDOps *dstOps,
                            GlyphInfo *ginfo, jint x, jint y,
                            jboolean rgbOrder, jint contrast)
 {
-    CacheCellInfo *cell;
+    MTLCacheCellInfo *cell;
     jfloat tx1, ty1, tx2, ty2;
     jint w = ginfo->width;
     jint h = ginfo->height;
@@ -402,19 +372,15 @@ MTLTR_DrawLCDGlyphViaCache(MTLContext *mtlc, BMTLSDOps *dstOps,
             DisableColorGlyphPainting(mtlc);
         }
 
-        if (glyphCacheLCD == NULL) {
-            if (!MTLTR_InitGlyphCache(mtlc, JNI_TRUE)) {
-                return JNI_FALSE;
-            }
-        }
-        if (lcdCacheEncoder == nil) {
-            lcdCacheEncoder = [mtlc.encoderManager getLCDEncoder:dstOps->pTexture isSrcOpaque:YES isDstOpaque:YES];
-        }
         if (rgbOrder != lastRGBOrder) {
             // need to invalidate the cache in this case; see comments
             // for lastRGBOrder above
-            MTLGlyphCache_Invalidate(glyphCacheLCD);
+            [mtlc.glyphCacheLCD free];
             lastRGBOrder = rgbOrder;
+        }
+
+        if (!MTLTR_ValidateGlyphCache(mtlc, dstOps, JNI_TRUE)) {
+            return JNI_FALSE;
         }
 
         glyphMode = MODE_USE_CACHE_LCD;
@@ -423,32 +389,32 @@ MTLTR_DrawLCDGlyphViaCache(MTLContext *mtlc, BMTLSDOps *dstOps,
     if (ginfo->cellInfo == NULL) {
         // attempt to add glyph to accelerated glyph cache
         // TODO : Handle RGB order
-        MTLTR_AddToGlyphCache(ginfo, mtlc, JNI_TRUE);
+        MTLTR_AddToGlyphCache(ginfo, mtlc, dstOps, JNI_TRUE, 0);
 
         if (ginfo->cellInfo == NULL) {
             // we'll just no-op in the rare case that the cell is NULL
             return JNI_TRUE;
         }
     }
-    cell = (CacheCellInfo *) (ginfo->cellInfo);
+    cell = (MTLCacheCellInfo *) (ginfo->cellInfo);
     cell->timesRendered++;
 
-    MTLTR_SetLCDContrast(mtlc, contrast, lcdCacheEncoder);
+    MTLTR_SetLCDContrast(mtlc, contrast, mtlc.glyphCacheLCD.cacheInfo->encoder);
     tx1 = cell->tx1;
     ty1 = cell->ty1;
     tx2 = cell->tx2;
     ty2 = cell->ty2;
 
-    J2dTraceLn4(J2D_TRACE_INFO, "tx1 = %f, ty1 = %f, tx2 = %f, ty2 = %f", tx1, ty1, tx2, ty2);
-    J2dTraceLn2(J2D_TRACE_INFO, "width = %d height = %d", dstOps->width, dstOps->height);
+    J2dTraceLn(J2D_TRACE_INFO, "tx1 = %f, ty1 = %f, tx2 = %f, ty2 = %f", tx1, ty1, tx2, ty2);
+    J2dTraceLn(J2D_TRACE_INFO, "width = %d height = %d", dstOps->width, dstOps->height);
 
     LCD_ADD_TRIANGLES(tx1, ty1, tx2, ty2, x, y, x+w, y+h);
 
-    [lcdCacheEncoder setVertexBytes:txtVertices length:sizeof(txtVertices) atIndex:MeshVertexBuffer];
-    [lcdCacheEncoder setFragmentTexture:glyphCacheLCD->texture atIndex:0];
-    [lcdCacheEncoder setFragmentTexture:dstOps->pTexture atIndex:1];
+    [mtlc.glyphCacheLCD.cacheInfo->encoder setVertexBytes:txtVertices length:sizeof(txtVertices) atIndex:MeshVertexBuffer];
+    [mtlc.glyphCacheLCD.cacheInfo->encoder setFragmentTexture:mtlc.glyphCacheLCD.cacheInfo->texture atIndex:0];
+    [mtlc.glyphCacheLCD.cacheInfo->encoder setFragmentTexture:dstOps->pTexture atIndex:1];
 
-    [lcdCacheEncoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+    [mtlc.glyphCacheLCD.cacheInfo->encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
 
     vertexCacheIndex = 0;
 
@@ -457,7 +423,7 @@ MTLTR_DrawLCDGlyphViaCache(MTLContext *mtlc, BMTLSDOps *dstOps,
 
 static jboolean
 MTLTR_DrawGrayscaleGlyphNoCache(MTLContext *mtlc,
-                                GlyphInfo *ginfo, jint x, jint y, BMTLSDOps *dstOps)
+                                GlyphInfo *ginfo, jint x, jint y, BMTLSDOps *dstOps, jint subimage)
 {
     jint tw, th;
     jint sx, sy, sw, sh;
@@ -471,7 +437,6 @@ MTLTR_DrawGrayscaleGlyphNoCache(MTLContext *mtlc,
             MTLTR_DisableGlyphVertexCache(mtlc);
         } else if (glyphMode == MODE_USE_CACHE_LCD) {
             [mtlc.encoderManager endEncoder];
-            lcdCacheEncoder = nil;
         } else if (glyphMode == MODE_NO_CACHE_COLOR) {
             DisableColorGlyphPainting(mtlc);
         }
@@ -490,10 +455,13 @@ MTLTR_DrawGrayscaleGlyphNoCache(MTLContext *mtlc,
         for (sx = 0; sx < w; sx += tw, x += tw) {
             sw = ((sx + tw) > w) ? (w - sx) : tw;
 
-            J2dTraceLn7(J2D_TRACE_INFO, "sx = %d sy = %d x = %d y = %d sw = %d sh = %d w = %d", sx, sy, x, y, sw, sh, w);
+            J2dTraceLn(J2D_TRACE_INFO,
+                       "sx = %d sy = %d x = %d y = %d sw = %d sh = %d w = %d",
+                       sx, sy, x, y, sw, sh, w);
             MTLVertexCache_AddMaskQuad(mtlc,
                                        sx, sy, x, y, sw, sh,
-                                       w, ginfo->image,
+                                       w, ginfo->image +
+                                          (ginfo->rowBytes * ginfo->height) * subimage,
                                        dstOps);
         }
     }
@@ -514,8 +482,10 @@ MTLTR_DrawLCDGlyphNoCache(MTLContext *mtlc, BMTLSDOps *dstOps,
     jint h = ginfo->height;
     id<MTLTexture> blitTexture = nil;
 
-    J2dTraceLn2(J2D_TRACE_INFO, "MTLTR_DrawLCDGlyphNoCache x %d, y%d", x, y);
-    J2dTraceLn3(J2D_TRACE_INFO, "MTLTR_DrawLCDGlyphNoCache rowBytesOffset=%d, rgbOrder=%d, contrast=%d", rowBytesOffset, rgbOrder, contrast);
+    J2dTraceLn(J2D_TRACE_INFO, "MTLTR_DrawLCDGlyphNoCache x %d, y%d", x, y);
+    J2dTraceLn(J2D_TRACE_INFO,
+               "MTLTR_DrawLCDGlyphNoCache rowBytesOffset=%d, rgbOrder=%d, contrast=%d",
+               rowBytesOffset, rgbOrder, contrast);
 
 
     id<MTLRenderCommandEncoder> encoder = nil;
@@ -535,7 +505,6 @@ MTLTR_DrawLCDGlyphNoCache(MTLContext *mtlc, BMTLSDOps *dstOps,
             MTLTR_DisableGlyphVertexCache(mtlc);
         } else if (glyphMode == MODE_USE_CACHE_LCD) {
             [mtlc.encoderManager endEncoder];
-            lcdCacheEncoder = nil;
         } else if (glyphMode == MODE_NO_CACHE_COLOR) {
             DisableColorGlyphPainting(mtlc);
         }
@@ -578,7 +547,9 @@ MTLTR_DrawLCDGlyphNoCache(MTLContext *mtlc, BMTLSDOps *dstOps,
     tx2 = 1.0f;
     ty2 = 1.0f;
 
-    J2dTraceLn2(J2D_TRACE_INFO, "MTLTR_DrawLCDGlyphNoCache : dstOps->width = %d, dstOps->height = %d", dstOps->width, dstOps->height);
+    J2dTraceLn(J2D_TRACE_INFO,
+               "MTLTR_DrawLCDGlyphNoCache : dstOps->width = %d, dstOps->height = %d",
+               dstOps->width, dstOps->height);
 
     LCD_ADD_TRIANGLES(tx1, ty1, tx2, ty2, x, y, x+w, y+h);
 
@@ -592,16 +563,7 @@ MTLTR_DrawLCDGlyphNoCache(MTLContext *mtlc, BMTLSDOps *dstOps,
     [mtlc.encoderManager endEncoder];
     [blitTexture release];
 
-    MTLCommandBufferWrapper* cbwrapper = [mtlc pullCommandBufferWrapper];
-
-    id<MTLCommandBuffer> commandbuf = [cbwrapper getCommandBuffer];
-    [commandbuf addCompletedHandler:^(id <MTLCommandBuffer> commandbuf) {
-        [cbwrapper release];
-    }];
-
-    [commandbuf commit];
-    [commandbuf waitUntilCompleted];
-
+    [mtlc commitCommandBuffer:YES display:NO];
     return JNI_TRUE;
 }
 
@@ -625,7 +587,6 @@ MTLTR_DrawColorGlyphNoCache(MTLContext *mtlc,
             MTLTR_DisableGlyphVertexCache(mtlc);
         } else if (glyphMode == MODE_USE_CACHE_LCD) {
             [mtlc.encoderManager endEncoder];
-            lcdCacheEncoder = nil;
         }
         glyphMode = MODE_NO_CACHE_COLOR;
         EnableColorGlyphPainting(mtlc);
@@ -650,9 +611,8 @@ MTLTR_DrawColorGlyphNoCache(MTLContext *mtlc,
     return JNI_TRUE;
 }
 
-// see DrawGlyphList.c for more on this macro...
-#define FLOOR_ASSIGN(l, r) \
-    if ((r)<0) (l) = ((int)floor(r)); else (l) = ((int)(r))
+#define ADJUST_SUBPIXEL_GLYPH_POSITION(coord, res) \
+    if ((res) > 1) (coord) += 0.5f / ((float)(res)) - 0.5f
 
 void
 MTLTR_DrawGlyphList(JNIEnv *env, MTLContext *mtlc, BMTLSDOps *dstOps,
@@ -673,7 +633,7 @@ MTLTR_DrawGlyphList(JNIEnv *env, MTLContext *mtlc, BMTLSDOps *dstOps,
     }
 
     glyphMode = MODE_NOT_INITED;
-    J2dTraceLn1(J2D_TRACE_INFO, "totalGlyphs = %d", totalGlyphs);
+    J2dTraceLn(J2D_TRACE_INFO, "totalGlyphs = %d", totalGlyphs);
     jboolean flushBeforeLCD = JNI_FALSE;
 
     for (glyphCounter = 0; glyphCounter < totalGlyphs; glyphCounter++) {
@@ -683,10 +643,10 @@ MTLTR_DrawGlyphList(JNIEnv *env, MTLContext *mtlc, BMTLSDOps *dstOps,
         jboolean ok;
         GlyphInfo *ginfo = (GlyphInfo *)jlong_to_ptr(NEXT_LONG(images));
 
-        if (ginfo == NULL) {
+        if (ginfo == NULL || ginfo == (void*) -1) {
             // this shouldn't happen, but if it does we'll just break out...
             J2dRlsTraceLn(J2D_TRACE_ERROR,
-                          "MTLTR_DrawGlyphList: glyph info is null");
+                          "MTLTR_DrawGlyphList: glyph info is %d", ginfo);
             break;
         }
 
@@ -695,15 +655,28 @@ MTLTR_DrawGlyphList(JNIEnv *env, MTLContext *mtlc, BMTLSDOps *dstOps,
             jfloat posy = NEXT_FLOAT(positions);
             glyphx = glyphListOrigX + posx + ginfo->topLeftX;
             glyphy = glyphListOrigY + posy + ginfo->topLeftY;
-            FLOOR_ASSIGN(x, glyphx);
-            FLOOR_ASSIGN(y, glyphy);
         } else {
             glyphx = glyphListOrigX + ginfo->topLeftX;
             glyphy = glyphListOrigY + ginfo->topLeftY;
-            FLOOR_ASSIGN(x, glyphx);
-            FLOOR_ASSIGN(y, glyphy);
             glyphListOrigX += ginfo->advanceX;
             glyphListOrigY += ginfo->advanceY;
+        }
+
+        int rx = ginfo->subpixelResolutionX;
+        int ry = ginfo->subpixelResolutionY;
+        ADJUST_SUBPIXEL_GLYPH_POSITION(glyphx, rx);
+        ADJUST_SUBPIXEL_GLYPH_POSITION(glyphy, ry);
+        float fx = floor(glyphx);
+        float fy = floor(glyphy);
+        x = (int) fx;
+        y = (int) fy;
+        int subimage;
+        if ((rx == 1 && ry == 1) || rx <= 0 || ry <= 0) {
+            subimage = 0;
+        } else {
+            int subx = (int) ((glyphx - fx) * (float) rx);
+            int suby = (int) ((glyphy - fy) * (float) ry);
+            subimage = subx + suby * rx;
         }
 
         if (ginfo->image == NULL) {
@@ -711,34 +684,26 @@ MTLTR_DrawGlyphList(JNIEnv *env, MTLContext *mtlc, BMTLSDOps *dstOps,
             continue;
         }
 
-        J2dTraceLn2(J2D_TRACE_INFO, "Glyph width = %d height = %d", ginfo->width, ginfo->height);
-        J2dTraceLn1(J2D_TRACE_INFO, "rowBytes = %d", ginfo->rowBytes);
-        if (ginfo->rowBytes == ginfo->width) {
+        J2dTraceLn(J2D_TRACE_INFO, "Glyph width = %d height = %d", ginfo->width, ginfo->height);
+        J2dTraceLn(J2D_TRACE_INFO, "rowBytes = %d", ginfo->rowBytes);
+        if (ginfo->format == sun_font_StrikeCache_PIXEL_FORMAT_GREYSCALE) {
             // grayscale or monochrome glyph data
             if (ginfo->width <= MTLTR_CACHE_CELL_WIDTH &&
                 ginfo->height <= MTLTR_CACHE_CELL_HEIGHT)
             {
                 J2dTraceLn(J2D_TRACE_INFO, "MTLTR_DrawGlyphList Grayscale cache");
-                ok = MTLTR_DrawGrayscaleGlyphViaCache(mtlc, ginfo, x, y, dstOps);
+                ok = MTLTR_DrawGrayscaleGlyphViaCache(mtlc, ginfo, x, y, dstOps, subimage);
             } else {
                 J2dTraceLn(J2D_TRACE_INFO, "MTLTR_DrawGlyphList Grayscale no cache");
-                ok = MTLTR_DrawGrayscaleGlyphNoCache(mtlc, ginfo, x, y, dstOps);
+                ok = MTLTR_DrawGrayscaleGlyphNoCache(mtlc, ginfo, x, y, dstOps, subimage);
             }
-        } else if (ginfo->rowBytes == ginfo->width * 4) {
+        } else if (ginfo->format == sun_font_StrikeCache_PIXEL_FORMAT_BGRA) {
             J2dTraceLn(J2D_TRACE_INFO, "MTLTR_DrawGlyphList color glyph no cache");
             ok = MTLTR_DrawColorGlyphNoCache(mtlc, ginfo, x, y, dstOps);
             flushBeforeLCD = JNI_FALSE;
         } else {
             if (!flushBeforeLCD) {
-                [mtlc.encoderManager endEncoder];
-                MTLCommandBufferWrapper* cbwrapper = [mtlc pullCommandBufferWrapper];
-
-                id<MTLCommandBuffer> commandbuf = [cbwrapper getCommandBuffer];
-                [commandbuf addCompletedHandler:^(id <MTLCommandBuffer> commandbuf) {
-                    [cbwrapper release];
-                }];
-
-                [commandbuf commit];
+                [mtlc commitCommandBuffer:NO display:NO];
                 flushBeforeLCD = JNI_TRUE;
             }
 
@@ -785,7 +750,6 @@ MTLTR_DrawGlyphList(JNIEnv *env, MTLContext *mtlc, BMTLSDOps *dstOps,
         MTLTR_DisableGlyphVertexCache(mtlc);
     } else if (glyphMode == MODE_USE_CACHE_LCD) {
         [mtlc.encoderManager endEncoder];
-        lcdCacheEncoder = nil;
     } else if (glyphMode == MODE_NO_CACHE_COLOR) {
         DisableColorGlyphPainting(mtlc);
     }
@@ -830,13 +794,7 @@ Java_sun_java2d_metal_MTLTextRenderer_drawGlyphList
         }
         if (mtlc != NULL) {
             RESET_PREVIOUS_OP();
-            [mtlc.encoderManager endEncoder];
-            MTLCommandBufferWrapper * cbwrapper = [mtlc pullCommandBufferWrapper];
-            id<MTLCommandBuffer> commandbuf = [cbwrapper getCommandBuffer];
-            [commandbuf addCompletedHandler:^(id <MTLCommandBuffer> commandbuf) {
-                [cbwrapper release];
-            }];
-            [commandbuf commit];
+            [mtlc commitCommandBuffer:NO display:NO];
         }
 
         (*env)->ReleasePrimitiveArrayCritical(env, imgArray,

@@ -25,12 +25,13 @@
 
 package sun.font;
 
-import java.awt.Font;
+import java.awt.*;
 import java.lang.ref.SoftReference;
 import java.util.concurrent.ConcurrentHashMap;
 
 import javax.swing.plaf.FontUIResource;
 
+import com.jetbrains.exported.JBRApi;
 import sun.awt.OSInfo;
 import sun.util.logging.PlatformLogger;
 
@@ -47,6 +48,8 @@ public final class FontUtilities {
     public static boolean useJDKScaler;
 
     public static boolean isWindows;
+
+    static Dimension subpixelResolution;
 
     private static boolean debugFonts = false;
     private static PlatformLogger logger = null;
@@ -108,6 +111,25 @@ public final class FontUtilities {
             }
             logging = logger.isEnabled();
         }
+
+        try {
+            String property = System.getProperty("java2d.font.subpixelResolution", "");
+            int separatorIndex = property.indexOf('x');
+            final int MAX_RESOLUTION = 16;
+            subpixelResolution = new Dimension(
+                    Math.max(Math.min(Integer.parseUnsignedInt(
+                            property.substring(0, separatorIndex)), MAX_RESOLUTION), 1),
+                    Math.max(Math.min(Integer.parseUnsignedInt(
+                            property.substring(separatorIndex + 1)), MAX_RESOLUTION), 1)
+            );
+        } catch (Exception ignore) {
+            subpixelResolution = new Dimension(4, 1);
+        }
+    }
+
+    @JBRApi.Provides("FontExtensions")
+    private static Dimension getSubpixelResolution() {
+        return subpixelResolution;
     }
 
     /**
@@ -128,7 +150,7 @@ public final class FontUtilities {
      * where the caller interprets 'layout' to mean any case where
      * one 'char' (ie the java type char) does not map to one glyph
      */
-    public static final int MAX_LAYOUT_CHARCODE = 0x206F;
+    public static final int MAX_LAYOUT_CHARCODE = CharToGlyphMapper.VSS_END;
 
     /**
      * Calls the private getFont2D() method in java.awt.Font objects.
@@ -293,6 +315,21 @@ public final class FontUtilities {
             return true;
         }
         else if (code >= 0x206a && code <= 0x206f) { // directional control
+            return true;
+        }
+        else if (code >= 0x20d0 && code <= 0x20f0) { // U+20D0 - U+20F0 combining diacritical marks for symbols
+            return true;
+        }
+        else if (code >= 0x1f1e6 && code <= 0x1f1ff) { // U+1F1E6 - U+1F1FF flag letters https://emojipedia.org/emoji-flag-sequence/
+            return true;
+        }
+        else if (code == 0x1f3f4) { // black flag https://emojipedia.org/emoji-tag-sequence/
+            return true;
+        }
+        else if (code >= 0x1f3fb && code <= 0x1f3ff) { // U+1F3FB - U+1F3FF emoji modifiers
+            return true;
+        }
+        else if (CharToGlyphMapper.isVariationSelector(code)) {
             return true;
         }
         return false;
@@ -511,10 +548,10 @@ public final class FontUtilities {
             compMap.put(physicalFont, compFont);
         }
         FontAccess.getFontAccess().setFont2D(fuir, compFont.handle);
-        /* marking this as a created font is needed as only created fonts
-         * copy their creator's handles.
+        /* marking this as a font with fallback to make sure its
+         * handle is copied to derived fonts.
          */
-        FontAccess.getFontAccess().setCreatedFont(fuir);
+        FontAccess.getFontAccess().setWithFallback(fuir);
         return fuir;
     }
 

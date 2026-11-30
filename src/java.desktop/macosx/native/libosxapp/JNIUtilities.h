@@ -31,6 +31,14 @@
 
 #import <Cocoa/Cocoa.h>
 
+/********        PROPERTY LOGGING SUPPORT    *********/
+
+#ifdef DEBUG
+    #define __JNIUTIL_LOG_PROP 1
+#else
+    #define __JNIUTIL_LOG_PROP 0
+#endif
+
 /********        LOGGING SUPPORT    *********/
 
 #define LOG_NULL(dst_var, name) \
@@ -160,6 +168,21 @@
 
 /*********       EXCEPTION_HANDLING    *********/
 
+JNIEXPORT void JNIUTIL_init();
+JNIEXPORT BOOL JNIUTIL_isLogJNIException();
+JNIEXPORT BOOL JNIUTIL_isAppkitTrace();
+JNIEXPORT BOOL JNIUTIL_isUseCocoaException();
+
+#define __JNI_LOG_JAVA_EXCEPTION(env, exc) \
+     NSLog(@"Java Exception (%s:%d %s): %@\nCallstack: %@", \
+         __FILE__, __LINE__, __FUNCTION__, \
+         ThrowableToNSString(env, exc), [NSThread callStackSymbols])
+
+#define __JNI_LOG_EXCEPTION(exception) \
+     NSLog(@"Apple AWT Cocoa Exception (%s:%d %s): %@\nCallstack: %@", \
+         __FILE__, __LINE__, __FUNCTION__, \
+         [exception description], [exception callStackSymbols])
+
 /*
  * Some explanation to set context of the bigger picture.
  * Before returning to Java from JNI, NSExceptions are caught - so long as
@@ -183,22 +206,27 @@
  * or maybe a way for the app to continue running depending on the exact
  * nature of the problem that has been detected and how survivable it is.
  */
-#define CHECK_EXCEPTION() \
-    if ((*env)->ExceptionCheck(env)) { \
-        if ([NSThread isMainThread] == YES) { \
-            if (getenv("JNU_APPKIT_TRACE")) { \
-                (*env)->ExceptionDescribe(env); \
-                NSLog(@"%@",[NSThread callStackSymbols]); \
-              } else { \
-                  (*env)->ExceptionClear(env); \
-              } \
-         }  \
-        if (getenv("JNU_NO_COCOA_EXCEPTION") == NULL) { \
-            [NSException raise:NSGenericException format:@"Java Exception"]; \
-        } else { \
-            (*env)->ExceptionClear(env); \
+#define CHECK_EXCEPTION_IN_ENV(env) { \
+    jthrowable exc = (*(env))->ExceptionOccurred(env); \
+    if (exc != NULL) { \
+        if ([NSThread isMainThread]) { \
+            if (JNIUTIL_isAppkitTrace()) { \
+                (*(env))->ExceptionDescribe(env); \
+                NSLog(@"%@", [NSThread callStackSymbols]); \
+            } \
         } \
-    };
+        (*(env))->ExceptionClear(env); \
+        if (JNIUTIL_isLogJNIException()) { \
+            __JNI_LOG_JAVA_EXCEPTION(env, exc); \
+        } \
+        if (JNIUTIL_isUseCocoaException()) { \
+            [NSException raise:NSGenericException \
+                        format:@"%@", ThrowableToNSString(env, exc)]; \
+        } \
+    } \
+};
+
+#define CHECK_EXCEPTION() CHECK_EXCEPTION_IN_ENV(env)
 
 #define CHECK_EXCEPTION_NULL_RETURN(x, y) \
     CHECK_EXCEPTION(); \
@@ -217,11 +245,11 @@
  */
 #define JNI_COCOA_EXIT(env) \
  } \
- @catch (NSException *e) { \
-     NSLog(@"%@", [e callStackSymbols]); \
+ @catch (NSException *exception) { \
+     __JNI_LOG_EXCEPTION(exception); \
  } \
  @finally { \
-    [pool drain]; \
+     [pool drain]; \
  };
 
 /* Same as above but adds a clean up action.
@@ -229,12 +257,12 @@
  */
 #define JNI_COCOA_EXIT_WITH_ACTION(env, action) \
  } \
- @catch (NSException *e) { \
+ @catch (NSException *exception) { \
      { action; }; \
-     NSLog(@"%@", [e callStackSymbols]); \
+     __JNI_LOG_EXCEPTION(exception); \
  } \
  @finally { \
-    [pool drain]; \
+     [pool drain]; \
  };
 
 /********        STRING CONVERSION SUPPORT    *********/
@@ -246,5 +274,7 @@ JNIEXPORT jstring NSStringToJavaString(JNIEnv* env, NSString *str);
 JNIEXPORT NSString* NormalizedPathNSStringFromJavaString(JNIEnv *env, jstring pathStr);
 
 JNIEXPORT jstring NormalizedPathJavaStringFromNSString(JNIEnv* env, NSString *str);
+
+JNIEXPORT NSString *ThrowableToNSString(JNIEnv *env, jthrowable exc);
 
 #endif /* __JNIUTILITIES_H */

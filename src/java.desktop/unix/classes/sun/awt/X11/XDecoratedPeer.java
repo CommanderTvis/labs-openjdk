@@ -27,7 +27,6 @@ package sun.awt.X11;
 import java.awt.*;
 
 import java.awt.event.ComponentEvent;
-import java.awt.event.InvocationEvent;
 import java.awt.event.WindowEvent;
 import java.util.Collections;
 import java.util.HashMap;
@@ -35,6 +34,7 @@ import java.util.Map;
 import java.util.Optional;
 
 import sun.awt.IconInfo;
+import sun.awt.PeerEvent;
 import sun.util.logging.PlatformLogger;
 
 import sun.awt.AWTAccessor;
@@ -50,11 +50,14 @@ abstract class XDecoratedPeer extends XWindowPeer {
     // reparented - indicates that WM has adopted the top-level.
     boolean configure_seen;
     boolean insets_corrected;
+    // Set to true after reconfigureContentWindow is called for the first time.
+    // Before this, content window may not be in sync with insets.
+    private boolean content_reconfigured;
 
     XIconWindow iconWindow;
     volatile WindowDimensions dimensions;
     XContentWindow content;
-    volatile Insets currentInsets;
+    private volatile Insets currentInsets; // Device-space
     XFocusProxyWindow focusProxy;
     static final Map<Class<?>,Insets> lastKnownInsets =
                                    Collections.synchronizedMap(new HashMap<>());
@@ -104,6 +107,9 @@ abstract class XDecoratedPeer extends XWindowPeer {
     void postInit(XCreateWindowParams params) {
         // The size hints must be set BEFORE mapping the window (see 6895647)
         updateSizeHints(dimensions);
+        if (isTargetUndecorated()) {
+            XWM.setGtkFrameExtents(window);
+        }
 
         // The super method maps the window if it's visible on the shared level
         super.postInit(params);
@@ -315,9 +321,6 @@ abstract class XDecoratedPeer extends XWindowPeer {
             insLog.finer("FRAME_EXTENTS: {0}", wm_set_insets);
         }
 
-        if (wm_set_insets != null) {
-            wm_set_insets = copyAndScaleDown(wm_set_insets);
-        }
         return wm_set_insets;
     }
 
@@ -352,19 +355,11 @@ abstract class XDecoratedPeer extends XWindowPeer {
             || ev.get_atom() == XWM.XA_NET_FRAME_EXTENTS.getAtom())
         {
             if (XWM.getWMID() != XWM.UNITY_COMPIZ_WM) {
-                if ((XWM.getWMID() == XWM.MUTTER_WM && !isTargetUndecorated() && isVisible())
-                    || getMWMDecorTitleProperty().isPresent()) {
-                    // Insets might have changed "in-flight" if that property
-                    // is present, so we need to get the actual values of
-                    // insets from the WM and propagate them through all the
-                    // proper channels.
-                    wm_set_insets = null;
-                    Insets in = getWMSetInsets(XAtom.get(ev.get_atom()));
-                    if (in != null && !in.equals(dimensions.getInsets())) {
-                        handleCorrectInsets(in);
-                    }
-                } else {
-                    getWMSetInsets(XAtom.get(ev.get_atom()));
+                wm_set_insets = null;
+                Insets in = getWMSetInsets(XAtom.get(ev.get_atom()));
+                if (isReparented() && (!isMapped() || getMWMDecorTitleProperty().isPresent()) &&
+                        in != null && !copyAndScaleDown(in).equals(dimensions.getInsets())) {
+                    handleCorrectInsets(in);
                 }
             } else {
                 if (!isReparented()) {
@@ -378,7 +373,7 @@ abstract class XDecoratedPeer extends XWindowPeer {
                 if (!isEmbedded() && !isTargetUndecorated()) {
                     lastKnownInsets.put(getClass(), in);
                 }
-                if (!in.equals(dimensions.getInsets())) {
+                if (!copyAndScaleDown(in).equals(dimensions.getInsets())) {
                     if (insets_corrected || isMaximized()) {
                         currentInsets = in;
                         insets_corrected = true;
@@ -414,6 +409,9 @@ abstract class XDecoratedPeer extends XWindowPeer {
         if (insLog.isLoggable(PlatformLogger.Level.FINE)) {
             insLog.fine(xe.toString());
         }
+
+        setPendingConfigureEvent(null);
+
         reparent_serial = xe.get_serial();
         long root = XlibWrapper.RootWindow(XToolkit.getDisplay(), getScreenNumber());
 
@@ -427,6 +425,10 @@ abstract class XDecoratedPeer extends XWindowPeer {
             insets_corrected = true;
             reshape(dimensions, SET_SIZE, false);
         } else if (xe.get_parent() == root) {
+            if (!isReparented()) {
+                // X server on Windows (e.g. Cygwin/X) does perform a no-op reparenting to the root window
+                return;
+            }
             configure_seen = false;
             insets_corrected = false;
 
@@ -457,7 +459,7 @@ abstract class XDecoratedPeer extends XWindowPeer {
                 }
                 // If these insets are equal to our current insets - no actions are necessary
                 Insets dimInsets = dimensions.getInsets();
-                if (correctWM.equals(dimInsets)) {
+                if (copyAndScaleDown(correctWM).equals(dimInsets)) {
                     insLog.finer("Insets are the same as estimated - no additional reshapes necessary");
                     no_reparent_artifacts = true;
                     insets_corrected = true;
@@ -466,9 +468,6 @@ abstract class XDecoratedPeer extends XWindowPeer {
                 }
             } else {
                 correctWM = XWM.getWM().getInsets(this, xe.get_window(), xe.get_parent());
-                if (correctWM != null) {
-                    correctWM = copyAndScaleDown(correctWM);
-                }
 
                 if (insLog.isLoggable(PlatformLogger.Level.FINER)) {
                     if (correctWM != null) {
@@ -508,10 +507,11 @@ abstract class XDecoratedPeer extends XWindowPeer {
         }
         WindowDimensions newDimensions = new WindowDimensions(dimensions);
         newDimensions.setInsets(getRealInsets());
+        Rectangle client = dimensions.getClientRect();
         dimensions = newDimensions;
         insets_corrected = true;
 
-        if (isMaximized()) {
+        if (isMaximized() || client.width <= 0 || client.height <= 0) {
             return;
         }
 
@@ -541,14 +541,11 @@ abstract class XDecoratedPeer extends XWindowPeer {
         } else {
             if (!isNull(currentInsets)) {
                 /* insets were set on wdata by System Properties */
-                return copy(currentInsets);
+                return currentInsets;
             } else {
                 Insets res = getWMSetInsets(null);
                 if (res == null) {
                     res = XWM.getWM().guessInsets(this);
-                    if (res != null) {
-                        res = copyAndScaleDown(res);
-                    }
                 }
                 return res;
             }
@@ -560,16 +557,21 @@ abstract class XDecoratedPeer extends XWindowPeer {
         currentInsets = copy(guessed);
     }
 
-    private Insets getRealInsets() {
+    @Override
+    Insets getRealUnscaledInsets() {
         if (isNull(currentInsets)) {
             applyGuessedInsets();
         }
         return currentInsets;
     }
 
+    Insets getRealInsets() {
+        return copyAndScaleDown(getRealUnscaledInsets());
+    }
+
     @Override
     public Insets getInsets() {
-        Insets in = copy(getRealInsets());
+        Insets in = getRealInsets();
         in.top += getMenuBarHeight();
         if (insLog.isLoggable(PlatformLogger.Level.FINEST)) {
             insLog.finest("Get insets returns {0}", in);
@@ -643,6 +645,27 @@ abstract class XDecoratedPeer extends XWindowPeer {
             updateSizeHints(dimensions);
             Rectangle client = dimensions.getClientRect();
             checkShellRect(client);
+
+            if (isTargetUndecorated() && this instanceof XFramePeer framePeer) {
+                if (isMaximized()) {
+                    // Under Xorg, if an undecorated (read: client-side decorated)
+                    // window has been maximized (either vertically or horizontally),
+                    // it cannot change its size programmatically until both maximized
+                    // states have been cleared. And since the window is undecorated, it also
+                    // cannot change its size with the user's help because
+                    // "undecorated" means "no borders" and that, perhaps incorrectly, implies
+                    // that there's nothing to grab on in order to resize interactively.
+                    // To exit this viscous circle, drop the maximized state. This does have
+                    // unpleasant side effects (such as an animation played by the WM), but
+                    // those seem to be a lesser evil than the total inability to resize.
+                    int state = framePeer.getState();
+                    if ((state & Frame.MAXIMIZED_BOTH) != Frame.MAXIMIZED_BOTH) {
+                        state &= ~Frame.MAXIMIZED_BOTH;
+                        framePeer.setExtendedState(state);
+                    }
+                }
+            }
+
             setShellBounds(client);
             if (content != null &&
                 !content.getSize().equals(newDimensions.getSize()))
@@ -711,7 +734,7 @@ abstract class XDecoratedPeer extends XWindowPeer {
               break;
           case SET_CLIENT_SIZE: {
               // Sets client rect size. Width and height contain insets.
-              Insets in = currentInsets;
+              Insets in = getRealInsets();
               width -= in.left+in.right;
               height -= in.top+in.bottom;
               dims.setClientSize(width, height);
@@ -756,6 +779,30 @@ abstract class XDecoratedPeer extends XWindowPeer {
             return;
         }
         content.setContentBounds(dims);
+        content_reconfigured = true;
+    }
+
+    private XEvent pendingConfigureEvent;
+
+    private void setPendingConfigureEvent(XConfigureEvent xev) {
+        if (pendingConfigureEvent != null) {
+            pendingConfigureEvent.dispose();
+        }
+        pendingConfigureEvent = xev == null ? null : xev.clone();
+    }
+
+    private void processPendingConfigureEvent() {
+        if (pendingConfigureEvent != null) {
+            processConfigureEvent(pendingConfigureEvent.get_xconfigure());
+            pendingConfigureEvent.dispose();
+            pendingConfigureEvent = null;
+        }
+    }
+
+    @Override
+    public void handleMapNotifyEvent(XEvent xev) {
+        processPendingConfigureEvent();
+        super.handleMapNotifyEvent(xev);
     }
 
     boolean no_reparent_artifacts = false;
@@ -797,24 +844,30 @@ abstract class XDecoratedPeer extends XWindowPeer {
             return;
         }
 
-        /*
-         * Some window managers configure before we are reparented and
-         * the send event flag is set! ugh... (Enlightenment for one,
-         * possibly MWM as well).  If we haven't been reparented yet
-         * this is just the WM shuffling us into position.  Ignore
-         * it!!!! or we wind up in a bogus location.
-         */
         int runningWM = XWM.getWMID();
         if (insLog.isLoggable(PlatformLogger.Level.FINE)) {
             insLog.fine("reparented={0}, visible={1}, WM={2}, decorations={3}",
                         isReparented(), isVisible(), runningWM, getDecorations());
         }
-        if (!isReparented() && isVisible() && runningWM != XWM.NO_WM
-                &&  !XWM.isNonReparentingWM()
-                && getDecorations() != XWindowAttributesData.AWT_DECOR_NONE) {
-            insLog.fine("- visible but not reparented, skipping");
-            return;
+        if (!isReparented() && isVisible() && getDecorations() != XWindowAttributesData.AWT_DECOR_NONE) {
+            if (ENABLE_REPARENTING_CHECK) {
+                if (runningWM != XWM.NO_WM && !XWM.isNonReparentingWM()) {
+                    insLog.fine("- visible but not reparented, skipping");
+                    return;
+                }
+            } else if (!isMapped()) {
+                // For reparenting window managers we're not processing ConfigureNotify events received before
+                // ReparentNotify. But we cannot know for sure whether WM is reparenting or not, so we remember
+                // the last received ConfigureNotify event, and process it at the time MapNotify is received.
+                setPendingConfigureEvent(xe);
+                return;
+            }
         }
+
+        processConfigureEvent(xe);
+    }
+
+    private void processConfigureEvent(XConfigureEvent xe) {
         //Last chance to correct insets
         if (!insets_corrected && getDecorations() != XWindowAttributesData.AWT_DECOR_NONE) {
             long parent = XlibUtil.getParentWindow(window);
@@ -827,7 +880,7 @@ abstract class XDecoratedPeer extends XWindowPeer {
                 }
             }
             if (correctWM != null) {
-                handleCorrectInsets(copyAndScaleDown(correctWM));
+                handleCorrectInsets(correctWM);
             } else {
                 //Only one attempt to correct insets is made (to lower risk)
                 //if insets are still not available we simply set the flag
@@ -837,28 +890,39 @@ abstract class XDecoratedPeer extends XWindowPeer {
 
         updateChildrenSizes();
 
-        Point newLocation = getNewLocation(xe, currentInsets.left, currentInsets.top);
-        WindowDimensions newDimensions =
-                new WindowDimensions(newLocation,
-                                     new Dimension(scaleDown(xe.get_width()),
-                                                   scaleDown(xe.get_height())),
-                                     copy(currentInsets), true);
+        WindowLocation eventLocation = getNewLocation(xe);
+        var insets = dimensions.getInsets();
+        var insetsWidth = scaleUp(insets.left + insets.right);
+        var insetsHeight = scaleUp(insets.top + insets.bottom);
+        Dimension eventDimension = new Dimension(xe.get_width() + insetsWidth, xe.get_height() + insetsHeight);
+        boolean xinerama = XToolkit.localEnv.runningXinerama();
 
-        if (insLog.isLoggable(PlatformLogger.Level.FINER)) {
-            insLog.finer("Insets are {0}, new dimensions {1}",
-                     currentInsets, newDimensions);
-        }
+        SunToolkit.executeOnEventHandlerThread(target, () -> {
+            Point oldLocation = getLocation();
+            Dimension newSize = xinerama
+                    ? checkIfOnNewScreen(new Rectangle(eventLocation.getDeviceLocation(), eventDimension))
+                    : new Dimension(scaleDown(eventDimension.width), scaleDown(eventDimension.height));
+            Point newUserLocation = eventLocation.getUserLocation();
+            WindowDimensions newDimensions = new WindowDimensions(newUserLocation, newSize, getRealInsets(), false);
+            if (insLog.isLoggable(PlatformLogger.Level.FINER)) {
+                insLog.finer("Insets are {0}, new dimensions {1}",
+                        getRealInsets(), newDimensions);
+            }
+            dimensions = newDimensions;
+            if (!newUserLocation.equals(oldLocation)) {
+                handleMoved(newDimensions);
+            }
+            reconfigureContentWindow(newDimensions);
+            updateChildrenSizes();
+        });
+    }
 
-        checkIfOnNewScreen(newDimensions.getBounds());
-
-        Point oldLocation = getLocation();
-        dimensions = newDimensions;
-        if (!newLocation.equals(oldLocation)) {
-            handleMoved(newDimensions);
-        }
-        reconfigureContentWindow(newDimensions);
-        updateChildrenSizes();
-
+    @Override
+    WindowLocation queryXLocation() {
+        XContentWindow c = content;
+        boolean client = c == null || !content_reconfigured;
+        return new WindowLocation(XlibUtil.translateCoordinates(client ? window : c.getWindow(),
+                XlibWrapper.RootWindow(XToolkit.getDisplay(), getScreenNumber()), 0, 0), client);
     }
 
     private void checkShellRectSize(Rectangle shellRect) {
@@ -885,9 +949,9 @@ abstract class XDecoratedPeer extends XWindowPeer {
             insLog.fine("Setting shell bounds on " + this + " to " + rec);
         }
         updateSizeHints(rec.x, rec.y, rec.width, rec.height);
+        Point p = parentWindow == null ? scaleUp(rec.x, rec.y) : new Point(scaleUp(rec.x), scaleUp(rec.y));
         XlibWrapper.XMoveResizeWindow(XToolkit.getDisplay(), getShell(),
-                                      scaleUp(rec.x), scaleUp(rec.y),
-                                      scaleUp(rec.width), scaleUp(rec.height));
+                                      p.x, p.y, scaleUp(rec.width), scaleUp(rec.height));
     }
 
     private void setShellSize(Rectangle rec) {
@@ -904,8 +968,8 @@ abstract class XDecoratedPeer extends XWindowPeer {
             insLog.fine("Setting shell position on " + this + " to " + rec);
         }
         updateSizeHints(rec.x, rec.y, rec.width, rec.height);
-        XlibWrapper.XMoveWindow(XToolkit.getDisplay(), getShell(),
-                                scaleUp(rec.x), scaleUp(rec.y));
+        Point p = parentWindow == null ? scaleUp(rec.x, rec.y) : new Point(scaleUp(rec.x), scaleUp(rec.y));
+        XlibWrapper.XMoveWindow(XToolkit.getDisplay(), getShell(), p.x, p.y);
     }
 
     public void setResizable(boolean resizable) {
@@ -1101,15 +1165,32 @@ abstract class XDecoratedPeer extends XWindowPeer {
         super.handleClientMessage(xev);
         XClientMessageEvent cl = xev.get_xclient();
         if ((wm_protocols != null) && (cl.get_message_type() == wm_protocols.getAtom())) {
+            long timestamp = getTimeStampFromClientMessage(cl);
+            // We should treat WM_TAKE_FOCUS and WM_DELETE_WINDOW messages as user interaction, as they can originate
+            // e.g. from user clicking on window title bar and window close button correspondingly
+            // (there will be no ButtonPress/ButtonRelease events in those cases).
+            // The received timestamp will be used to set _NET_WM_USER_TIME on newly opened windows to ensure their
+            // correct focusing/positioning, but we don't set it on current window to avoid race conditions (when e.g.
+            // WM_TAKE_FOCUS arrives around the time of new window opening).
+            setUserTime(timestamp, true, false);
+
             if (cl.get_data(0) == wm_delete_window.getAtom()) {
                 handleQuit();
             } else if (cl.get_data(0) == wm_take_focus.getAtom()) {
-                handleWmTakeFocus(cl);
+                handleWmTakeFocus(timestamp);
             }
         }
     }
 
-    private void handleWmTakeFocus(XClientMessageEvent cl) {
+    private static long getTimeStampFromClientMessage(XClientMessageEvent cl) {
+        long requestTimeStamp = cl.get_data(1);
+        // older versions of KDE window manager always send 0 ('CurrentTime') as timestamp,
+        // even though it seems to violate ICCCM specification
+        // (see https://bugs.kde.org/show_bug.cgi?id=347153 and https://bugs.kde.org/show_bug.cgi?id=421068)
+        return requestTimeStamp == 0 ? XToolkit.getCurrentServerTime() : requestTimeStamp;
+    }
+
+    private void handleWmTakeFocus(long requestTimeStamp) {
         if (focusLog.isLoggable(PlatformLogger.Level.FINE)) {
             focusLog.fine("WM_TAKE_FOCUS on {0}", this);
         }
@@ -1120,14 +1201,14 @@ abstract class XDecoratedPeer extends XWindowPeer {
                     .getCurrentFocusedWindow();
             Window activeWindow = XWindowPeer.getDecoratedOwner(focusedWindow);
             if (activeWindow != target) {
-                requestWindowFocus(cl.get_data(1), true);
+                requestWindowFocus(requestTimeStamp, true);
             } else {
                 WindowEvent we = new WindowEvent(focusedWindow,
                         WindowEvent.WINDOW_GAINED_FOCUS);
                 sendEvent(we);
             }
         } else {
-            requestWindowFocus(cl.get_data(1), true);
+            requestWindowFocus(requestTimeStamp, true);
         }
     }
 
@@ -1229,7 +1310,7 @@ abstract class XDecoratedPeer extends XWindowPeer {
 
     @Override
     boolean isOverrideRedirect() {
-        return Window.Type.POPUP.equals(getWindowType());
+        return Window.Type.POPUP.equals(getWindowType()) && !XWM.isKDE2();
     }
 
     @Override
@@ -1247,6 +1328,18 @@ abstract class XDecoratedPeer extends XWindowPeer {
         }
 
         XWindowPeer toFocus = this;
+
+        if (!FULL_MODAL_TRANSIENTS_CHAIN && modalBlocker != null && !haveCommonAncestor(target, modalBlocker)) {
+            toFocus = AWTAccessor.getComponentAccessor().getPeer(modalBlocker);
+            // raising an already top-most window is a no-op, but we perform corresponding
+            // check here to avoid xmonad WM going into an infinite loop - raise request
+            // causes it to refresh internal state and re-send WM_TAKE_FOCUS message
+            if (!toFocus.isTopMostWindow()) {
+                toFocus.toFront();
+                return false;
+            }
+        }
+
         while (toFocus.nextTransientFor != null) {
             toFocus = toFocus.nextTransientFor;
         }
@@ -1323,7 +1416,7 @@ abstract class XDecoratedPeer extends XWindowPeer {
              * WM_TAKE_FOCUS (when FocusIn is generated via XSetInputFocus call) but
              * definitely before the Frame gets FocusIn event (when this method is called).
              */
-            postEvent(new InvocationEvent(target, new Runnable() {
+            postEvent(new PeerEvent(target, new Runnable() {
                 public void run() {
                     XWindowPeer fw = null;
                     synchronized (getStateLock()) {
@@ -1335,7 +1428,7 @@ abstract class XDecoratedPeer extends XWindowPeer {
                     }
                     fw.handleWindowFocusIn_Dispatch();
                 }
-            }));
+            }, PeerEvent.ULTIMATE_PRIORITY_EVENT));
         }
     }
 
@@ -1372,5 +1465,45 @@ abstract class XDecoratedPeer extends XWindowPeer {
 
     public final boolean getWindowTitleVisible() {
         return getMWMDecorTitleProperty().orElse(true);
+    }
+
+    @Override
+    void syncBounds() {
+        Rectangle r = target.getBounds();
+        Insets ins = getRealInsets();
+        if (r.width <= ins.left + ins.right || r.height <= ins.top + ins.bottom) {
+            return;
+        }
+
+        if (XWindowPeer.RESIZE_WITH_SCALE) {
+            if (syncSizeOnly && dimensions != null) {
+                dimensions.setSize(r.width, r.height);
+                dimensions.setInsets(ins);
+                boolean isMaximized = target instanceof Frame f && (f.getExtendedState() & Frame.MAXIMIZED_BOTH) != 0;
+                // When a window is maximized, affirming its size through an explicit request to the X server
+                // may make the window fullscreen, which has undesirable consequences. Also, when a window
+                // already has the maximized attributes, it is already properly sized, so no need to
+                // resize explicitly.
+                if (!isMaximized) {
+                    xSetSize(r.width, r.height);
+                }
+            } else {
+                dimensions = new WindowDimensions(r, ins, false);
+                xSetBounds(r.x, r.y, r.width, r.height);
+            }
+        }
+        reconfigureContentWindow(dimensions);
+        doValidateSurface();
+        layout();
+    }
+
+    @Override
+    public boolean updateGraphicsData(GraphicsConfiguration gc) {
+        if (content != null) {
+            content.initGraphicsConfiguration();
+        }
+        boolean ret = super.updateGraphicsData(gc);
+        updateMinimumSize();
+        return ret;
     }
 }

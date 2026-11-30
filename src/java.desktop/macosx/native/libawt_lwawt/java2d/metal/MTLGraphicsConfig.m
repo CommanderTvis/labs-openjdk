@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019, 2021, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2019, 2025, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -37,52 +37,26 @@ void
 MTLGC_DestroyMTLGraphicsConfig(jlong pConfigInfo)
 {
     J2dTraceLn(J2D_TRACE_INFO, "MTLGC_DestroyMTLGraphicsConfig");
-
-    MTLGraphicsConfigInfo *mtlinfo =
-        (MTLGraphicsConfigInfo *)jlong_to_ptr(pConfigInfo);
+    JNI_COCOA_ENTER(env);
+    __block MTLGraphicsConfigInfo *mtlinfo = (MTLGraphicsConfigInfo *)jlong_to_ptr(pConfigInfo);
     if (mtlinfo == NULL) {
         J2dRlsTraceLn(J2D_TRACE_ERROR,
                       "MTLGC_DestroyMTLGraphicsConfig: info is null");
         return;
     }
-
-    MTLContext *mtlc = (MTLContext*)mtlinfo->context;
-    if (mtlc != NULL) {
-        [mtlinfo->context release];
-        mtlinfo->context = nil;
-    }
-    free(mtlinfo);
-}
-
-JNIEXPORT jboolean JNICALL
-Java_sun_java2d_metal_MTLGraphicsConfig_tryLoadMetalLibrary
-    (JNIEnv *env, jclass mtlgc, jint displayID, jstring shadersLibName)
-{
-    __block jboolean ret = JNI_FALSE;
-
-JNI_COCOA_ENTER(env);
-
-    __block NSString* path = NormalizedPathNSStringFromJavaString(env, shadersLibName);
-
-    [ThreadUtilities performOnMainThreadWaiting:YES block:^() {
-
-        id<MTLDevice> device = CGDirectDisplayCopyCurrentMetalDevice(displayID);
-        if (device != nil) {
-            NSError* error = nil;
-            id<MTLLibrary> lib = [device newLibraryWithFile:path error:&error];
-            if (lib != nil) {
-                ret = JNI_TRUE;
-            } else {
-                J2dRlsTraceLn(J2D_TRACE_ERROR, "MTLGraphicsConfig_tryLoadMetalLibrary - Failed to load Metal shader library.");
-            }
-        } else {
-            J2dRlsTraceLn(J2D_TRACE_ERROR, "MTLGraphicsConfig_tryLoadMetalLibrary - Failed to create MTLDevice.");
+    __block MTLContext *mtlc = (MTLContext*)mtlinfo->context;
+    mtlinfo->context = nil;
+    [ThreadUtilities performOnMainThreadWaiting:NO useJavaModes:NO // critical
+                                          block:^() {
+        AWT_ASSERT_APPKIT_THREAD;
+        if (mtlc != NULL) {
+            [MTLContext releaseContext:mtlc];
         }
+        free(mtlinfo);
     }];
-
-JNI_COCOA_EXIT(env);
-    return ret;
+    JNI_COCOA_EXIT(env);
 }
+
 
 /**
  * Determines whether the Metal pipeline can be used for a given screen number and
@@ -96,16 +70,16 @@ JNIEXPORT jlong JNICALL
 Java_sun_java2d_metal_MTLGraphicsConfig_getMTLConfigInfo
     (JNIEnv *env, jclass mtlgc, jint displayID, jstring mtlShadersLib)
 {
-    __block MTLContext* mtlc = nil;
     __block MTLGraphicsConfigInfo* mtlinfo = nil;
 
 JNI_COCOA_ENTER(env);
 
     __block NSString* path = NormalizedPathNSStringFromJavaString(env, mtlShadersLib);
 
-    [ThreadUtilities performOnMainThreadWaiting:YES block:^() {
-
-        mtlc = [[MTLContext alloc] initWithDevice:CGDirectDisplayCopyCurrentMetalDevice(displayID)
+    [ThreadUtilities performOnMainThreadWaiting:YES useJavaModes:NO // critical
+                                          block:^() {
+        AWT_ASSERT_APPKIT_THREAD;
+        MTLContext* mtlc = [MTLContext createContextWithDeviceIfAbsent:displayID
                                        shadersLib:path];
         if (mtlc != 0L) {
             // create the MTLGraphicsConfigInfo record for this context
@@ -113,6 +87,7 @@ JNI_COCOA_ENTER(env);
             if (mtlinfo != NULL) {
                 memset(mtlinfo, 0, sizeof(MTLGraphicsConfigInfo));
                 mtlinfo->context = mtlc;
+                mtlinfo->displayID = displayID;
             } else {
                 J2dRlsTraceLn(J2D_TRACE_ERROR, "MTLGraphicsConfig_getMTLConfigInfo: could not allocate memory for mtlinfo");
                 [mtlc release];
@@ -135,4 +110,15 @@ Java_sun_java2d_metal_MTLGraphicsConfig_nativeGetMaxTextureSize
     J2dTraceLn(J2D_TRACE_INFO, "MTLGraphicsConfig_nativeGetMaxTextureSize");
 
     return (jint)MTL_GPU_FAMILY_MAC_TXT_SIZE;
+}
+
+JNIEXPORT void JNICALL
+Java_sun_java2d_metal_MTLGraphicsConfig_displayReconfigurationDone
+(JNIEnv *env, jclass mtlgc)
+{
+    JNI_COCOA_ENTER(env);
+
+    [MTLContext processContextStoreNotification:MTLDCM_DISPLAY_RECONFIGURE];
+
+    JNI_COCOA_EXIT(env);
 }

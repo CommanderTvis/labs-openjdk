@@ -45,15 +45,12 @@ import java.lang.ref.SoftReference;
 import java.nio.file.Files;
 import java.text.AttributedCharacterIterator.Attribute;
 import java.text.CharacterIterator;
-import java.util.EventListener;
-import java.util.Hashtable;
-import java.util.Locale;
-import java.util.Map;
+import java.util.*;
 
+import com.jetbrains.exported.JBRApi;
 import sun.awt.ComponentFactory;
 import sun.font.AttributeMap;
 import sun.font.AttributeValues;
-import sun.font.CompositeFont;
 import sun.font.CoreMetrics;
 import sun.font.Font2D;
 import sun.font.Font2DHandle;
@@ -65,6 +62,7 @@ import sun.font.FontManagerFactory;
 import sun.font.FontUtilities;
 import sun.font.GlyphLayout;
 import sun.font.StandardGlyphVector;
+import sun.font.SunLayoutEngine;
 
 import static sun.font.EAttribute.EBACKGROUND;
 import static sun.font.EAttribute.EBIDI_EMBEDDING;
@@ -265,8 +263,8 @@ public class Font implements java.io.Serializable
             font.font2DHandle = handle;
         }
 
-        public void setCreatedFont(Font font) {
-            font.createdFont = true;
+        public void setWithFallback(Font font) {
+            font.withFallback = true;
         }
 
         public boolean isCreatedFont(Font font) {
@@ -276,6 +274,28 @@ public class Font implements java.io.Serializable
         @Override
         public FontPeer getFontPeer(final Font font) {
             return font.getFontPeer();
+        }
+
+        @Override
+        public String[] getFeatures(Font font) {
+            int size = font.featureArray == null ? 0 : font.featureArray.length;
+            String[] fs = new String[size + 3];
+            if (size > 0) System.arraycopy(font.featureArray, 0, fs, 0, size);
+            fs[size++] = KERN_FEATURE + "=" + font.getAttributeValues().getKerning();
+            fs[size++] = LIGA_FEATURE + "=" + font.getAttributeValues().getLigatures();
+            fs[size]   = CALT_FEATURE + "=" + font.getAttributeValues().getLigatures();
+            return fs;
+        }
+
+        @Override
+        public boolean isComplexRendering(Font font) {
+            return (font.values != null && (font.values.getLigatures() != 0 || font.values.getTracking() != 0 ||
+                    font.values.getBaselineTransform() != null)) || font.featureArray != null;
+        }
+
+        @Override
+        public boolean isKerning(Font font) {
+            return font.values != null && (font.values.getKerning() != 0);
         }
     }
 
@@ -399,6 +419,11 @@ public class Font implements java.io.Serializable
      */
     public static final int TYPE1_FONT = 1;
 
+    private static final String CALT_FEATURE = "calt";
+    private static final String LIGA_FEATURE = "liga";
+    private static final String KERN_FEATURE = "kern";
+
+
     /**
      * The logical name of this {@code Font}, as passed to the
      * constructor.
@@ -438,6 +463,18 @@ public class Font implements java.io.Serializable
     protected float pointSize;
 
     /**
+     * OpenType's features setup as list of tag and corresponding value.<br>
+     * This field represent map of features where key is feature's tag and value is feature's value<br>
+     * Ordered map choose intentionally as field's type. It allows to correctly comparing two Font objects
+     *
+     * @serial
+     * @see #deriveFont(Font, Features)
+     */
+    private String[] featureArray;
+    @Deprecated
+    private TreeMap<String, Integer> features; // Kept for compatibility
+
+    /**
      * The platform specific font information.
      */
     private transient FontPeer peer;
@@ -452,6 +489,12 @@ public class Font implements java.io.Serializable
      * must be set on all derived fonts too.
      */
     private transient boolean createdFont = false;
+
+    /*
+     * Font with fallback components (using CompositeFont), its font2dHandle
+     * should be copied to derived fonts.
+     */
+    private transient boolean withFallback;
 
     /*
      * This is true if the font transform is not identity.  It
@@ -595,35 +638,37 @@ public class Font implements java.io.Serializable
         this.pointSize = size;
     }
 
-    private Font(String name, int style, float sizePts) {
+    private Font(String name, int style, float sizePts, String[] features) {
         this.name = (name != null) ? name : "Default";
         this.style = (style & ~0x03) == 0 ? style : 0;
         this.size = (int)(sizePts + 0.5);
         this.pointSize = sizePts;
+        this.featureArray = features;
+        this.hasLayoutAttributes |= this.featureArray != null;
     }
 
     /* This constructor is used by deriveFont when attributes is null */
     private Font(String name, int style, float sizePts,
-                 boolean created, Font2DHandle handle) {
-        this(name, style, sizePts);
+                 boolean created, boolean withFallback,
+                 Font2DHandle handle, boolean useOldHandle, String[] features) {
+        this(name, style, sizePts, features);
         this.createdFont = created;
+        this.withFallback = withFallback;
         /* Fonts created from a stream will use the same font2D instance
          * as the parent.
-         * One exception is that if the derived font is requested to be
-         * in a different style, then also check if its a CompositeFont
-         * and if so build a new CompositeFont from components of that style.
-         * CompositeFonts can only be marked as "created" if they are used
-         * to add fall backs to a physical font. And non-composites are
-         * always from "Font.createFont()" and shouldn't get this treatment.
+         * When a derived font is requested to be in a different style
+         * than a base font with fallback, then build a new CompositeFont
+         * from components of that style.
          */
-        if (created) {
-            if (handle.font2D instanceof CompositeFont &&
-                handle.font2D.getStyle() != style) {
+        if (withFallback) {
+            if (handle.font2D.getStyle() != style) {
                 FontManager fm = FontManagerFactory.getInstance();
                 this.font2DHandle = fm.getNewComposite(null, style, handle);
             } else {
                 this.font2DHandle = handle;
             }
+        } else if (created || useOldHandle) {
+            this.font2DHandle = handle;
         }
     }
 
@@ -649,7 +694,7 @@ public class Font implements java.io.Serializable
      * parent. They can be distinguished because the "created" argument
      * will be "true". Since there is no way to recreate these fonts they
      * need to have the handle to the underlying font2D passed in.
-     * "created" is also true when a special composite is referenced by the
+     * "withFallback" flag is set when a special composite is referenced by the
      * handle for essentially the same reasons.
      * But when deriving a font in these cases two particular attributes
      * need special attention: family/face and style.
@@ -668,10 +713,13 @@ public class Font implements java.io.Serializable
      * In these cases there is no need to interrogate "values".
      */
     private Font(AttributeValues values, String oldName, int oldStyle,
-                 boolean created, Font2DHandle handle) {
+                 boolean created, boolean withFallback,
+                 Font2DHandle handle, boolean useOldHandle, String[] features) {
 
+        this.featureArray = features;
         this.createdFont = created;
-        if (created) {
+        this.withFallback = withFallback;
+        if (created || withFallback) {
             this.font2DHandle = handle;
 
             String newName = null;
@@ -687,7 +735,7 @@ public class Font implements java.io.Serializable
                 if (values.getPosture() >= .2f) newStyle |= ITALIC;
                 if (oldStyle == newStyle)       newStyle  = -1;
             }
-            if (handle.font2D instanceof CompositeFont) {
+            if (withFallback) {
                 if (newStyle != -1 || newName != null) {
                     FontManager fm = FontManagerFactory.getInstance();
                     this.font2DHandle =
@@ -695,10 +743,14 @@ public class Font implements java.io.Serializable
                 }
             } else if (newName != null) {
                 this.createdFont = false;
+                this.withFallback = false;
                 this.font2DHandle = null;
             }
+        } else if (useOldHandle) {
+            this.font2DHandle = handle;
         }
         initFromValues(values);
+        this.hasLayoutAttributes |= this.featureArray != null;
     }
 
     /**
@@ -727,6 +779,11 @@ public class Font implements java.io.Serializable
      * @since 1.6
      */
     protected Font(Font font) {
+        this(font, font.featureArray);
+    }
+
+    private Font(Font font, String[] features) {
+        this.featureArray = features;
         if (font.values != null) {
             initFromValues(font.getAttributeValues().clone());
         } else {
@@ -735,8 +792,10 @@ public class Font implements java.io.Serializable
             this.size = font.size;
             this.pointSize = font.pointSize;
         }
+        this.hasLayoutAttributes |= this.featureArray != null;
         this.font2DHandle = font.font2DHandle;
         this.createdFont = font.createdFont;
+        this.withFallback = font.withFallback;
     }
 
     /**
@@ -786,7 +845,7 @@ public class Font implements java.io.Serializable
         if (values.getPosture() >= .2f) this.style |= ITALIC; // not  == .2f
 
         this.nonIdentityTx = values.anyNonDefault(EXTRA_MASK);
-        this.hasLayoutAttributes =  values.anyNonDefault(LAYOUT_MASK);
+        this.hasLayoutAttributes = values.anyNonDefault(LAYOUT_MASK);
     }
 
     /**
@@ -866,7 +925,8 @@ public class Font implements java.io.Serializable
                 values = font.getAttributeValues().clone();
                 values.merge(attributes, SECONDARY_MASK);
                 return new Font(values, font.name, font.style,
-                                font.createdFont, font.font2DHandle);
+                                font.createdFont, font.withFallback,
+                                font.font2DHandle, false, null);
             }
             return new Font(attributes);
         }
@@ -877,7 +937,8 @@ public class Font implements java.io.Serializable
                 AttributeValues values = font.getAttributeValues().clone();
                 values.merge(attributes, SECONDARY_MASK);
                 return new Font(values, font.name, font.style,
-                                font.createdFont, font.font2DHandle);
+                                font.createdFont, font.withFallback,
+                                font.font2DHandle, false, null);
             }
 
             return font;
@@ -1668,7 +1729,7 @@ public class Font implements java.io.Serializable
      */
     public int hashCode() {
         if (hash == 0) {
-            hash = name.hashCode() ^ style ^ size;
+            hash = name.hashCode() ^ style ^ size ^ Arrays.hashCode(featureArray);
             /* It is possible many fonts differ only in transform.
              * So include the transform in the hash calculation.
              * nonIdentityTx is set whenever there is a transform in
@@ -1705,7 +1766,9 @@ public class Font implements java.io.Serializable
                 nonIdentityTx == font.nonIdentityTx &&
                 hasLayoutAttributes == font.hasLayoutAttributes &&
                 pointSize == font.pointSize &&
-                name.equals(font.name)) {
+                withFallback == font.withFallback &&
+                name.equals(font.name) &&
+                Arrays.equals(featureArray, font.featureArray)) {
 
                 /* 'values' is usually initialized lazily, except when
                  * the font is constructed from a Map, or derived using
@@ -1764,7 +1827,7 @@ public class Font implements java.io.Serializable
      *
      * @serial
      */
-    private int fontSerializedDataVersion = 1;
+    private int fontSerializedDataVersion = 2;
 
     /**
      * Writes default serializable fields to a stream.
@@ -1811,6 +1874,11 @@ public class Font implements java.io.Serializable
             pointSize = (float)size;
         }
 
+        if (features != null) {
+            featureArray = features.entrySet().stream().map(e -> e.getKey() + "=" + e.getValue()).toArray(String[]::new);
+            features = null;
+        }
+
         // Handle fRequestedAttributes.
         // in 1.5, we always streamed out the font values plus
         // TRANSFORM, SUPERSCRIPT, and WIDTH, regardless of whether the
@@ -1829,13 +1897,14 @@ public class Font implements java.io.Serializable
             }
             values = getAttributeValues().merge(extras);
             this.nonIdentityTx = values.anyNonDefault(EXTRA_MASK);
-            this.hasLayoutAttributes =  values.anyNonDefault(LAYOUT_MASK);
+            this.hasLayoutAttributes = values.anyNonDefault(LAYOUT_MASK);
             } catch (Throwable t) {
                 throw new IOException(t);
             } finally {
-            fRequestedAttributes = null; // don't need it any more
+                fRequestedAttributes = null; // don't need it any more
+            }
         }
-    }
+        this.hasLayoutAttributes |= this.featureArray != null;
     }
 
     /**
@@ -1938,13 +2007,15 @@ public class Font implements java.io.Serializable
      */
     public Font deriveFont(int style, float size){
         if (values == null) {
-            return new Font(name, style, size, createdFont, font2DHandle);
+            return new Font(name, style, size, createdFont, withFallback,
+                            font2DHandle, false, featureArray);
         }
         AttributeValues newValues = getAttributeValues().clone();
         int oldStyle = (this.style != style) ? this.style : -1;
         applyStyle(style, newValues);
         newValues.setSize(size);
-        return new Font(newValues, null, oldStyle, createdFont, font2DHandle);
+        return new Font(newValues, null, oldStyle, createdFont, withFallback,
+                        font2DHandle, false, featureArray);
     }
 
     /**
@@ -1963,7 +2034,8 @@ public class Font implements java.io.Serializable
         int oldStyle = (this.style != style) ? this.style : -1;
         applyStyle(style, newValues);
         applyTransform(trans, newValues);
-        return new Font(newValues, null, oldStyle, createdFont, font2DHandle);
+        return new Font(newValues, null, oldStyle, createdFont, withFallback,
+                        font2DHandle, false, featureArray);
     }
 
     /**
@@ -1975,11 +2047,13 @@ public class Font implements java.io.Serializable
      */
     public Font deriveFont(float size){
         if (values == null) {
-            return new Font(name, style, size, createdFont, font2DHandle);
+            return new Font(name, style, size, createdFont, withFallback,
+                            font2DHandle, true, featureArray);
         }
         AttributeValues newValues = getAttributeValues().clone();
         newValues.setSize(size);
-        return new Font(newValues, null, -1, createdFont, font2DHandle);
+        return new Font(newValues, null, -1, createdFont, withFallback,
+                        font2DHandle, true, featureArray);
     }
 
     /**
@@ -1995,7 +2069,8 @@ public class Font implements java.io.Serializable
     public Font deriveFont(AffineTransform trans){
         AttributeValues newValues = getAttributeValues().clone();
         applyTransform(trans, newValues);
-        return new Font(newValues, null, -1, createdFont, font2DHandle);
+        return new Font(newValues, null, -1, createdFont, withFallback,
+                        font2DHandle, true, featureArray);
     }
 
     /**
@@ -2007,13 +2082,25 @@ public class Font implements java.io.Serializable
      */
     public Font deriveFont(int style){
         if (values == null) {
-           return new Font(name, style, size, createdFont, font2DHandle);
+           return new Font(name, style, size, createdFont, withFallback,
+                           font2DHandle, false, featureArray);
         }
         AttributeValues newValues = getAttributeValues().clone();
         int oldStyle = (this.style != style) ? this.style : -1;
         applyStyle(style, newValues);
-        return new Font(newValues, null, oldStyle, createdFont, font2DHandle);
+        return new Font(newValues, null, oldStyle, createdFont, withFallback,
+                        font2DHandle, false, featureArray);
     }
+
+    /*
+     * Set of attributes, updating which on a Font instance cannot possibly
+     * change the underlying Font2D instance it uses.
+     */
+    private static final Set<? extends Attribute> FONT_2D_UNRELATED_ATTRS
+            = Set.of(TextAttribute.KERNING,
+                     TextAttribute.LIGATURES,
+                     TextAttribute.SIZE,
+                     TextAttribute.TRANSFORM);
 
     /**
      * Creates a new {@code Font} object by replicating the current
@@ -2032,7 +2119,70 @@ public class Font implements java.io.Serializable
         AttributeValues newValues = getAttributeValues().clone();
         newValues.merge(attributes, RECOGNIZED_MASK);
 
-        return new Font(newValues, name, style, createdFont, font2DHandle);
+        boolean keepFont2DHandle = true;
+        for (Attribute attribute : attributes.keySet()) {
+            if (!FONT_2D_UNRELATED_ATTRS.contains(attribute)) {
+                keepFont2DHandle = false;
+                break;
+            }
+        }
+        return new Font(newValues, name, style, createdFont, withFallback,
+                        font2DHandle, keepFont2DHandle, featureArray);
+    }
+
+    @JBRApi.Provided("FontExtensions.Features")
+    @Deprecated(forRemoval = true)
+    private interface Features {
+        TreeMap<String, Integer> getAsTreeMap();
+    }
+
+    @JBRApi.Provides("FontExtensions#deriveFontWithFeatures")
+    @Deprecated(forRemoval = true)
+    private static Font deriveFont(Font font, Features features) {
+        TreeMap<String, Integer> map = features.getAsTreeMap();
+        String[] array = new String[map.size()];
+        int i = 0;
+        for (Map.Entry<String, Integer> e : map.entrySet()) {
+            validateFeature(array[i++] = e.getKey() + "=" + e.getValue());
+        }
+        return new Font(font, array);
+    }
+
+    private static void validateFeature(String f) {
+        int len = f.length();
+        invalid:if ((len == 4 || len > 5) &&
+                Character.isLetterOrDigit(f.charAt(0)) &&
+                Character.isLetterOrDigit(f.charAt(1)) &&
+                Character.isLetterOrDigit(f.charAt(2)) &&
+                Character.isLetterOrDigit(f.charAt(3))) {
+            if (len > 5 && f.charAt(4) == '=') {
+                for (int i = 5; i < len; i++) {
+                    if (!Character.isDigit(f.charAt(i))) break invalid;
+                }
+                if (f.startsWith("kern")) throw new IllegalArgumentException(
+                        "\"kern\" feature is not allowed here, use java.awt.font.TextAttribute.KERNING instead");
+                if (f.startsWith("liga") || f.startsWith("calt")) throw new IllegalArgumentException(
+                        "\"liga\" and \"calt\" features are not allowed here, use java.awt.font.TextAttribute.LIGATURES instead");
+            }
+            return;
+        }
+        throw new IllegalArgumentException("Invalid feature: \"" + f + "\", allowed syntax: \"kern\", or \"aalt=2\"");
+    }
+
+    @JBRApi.Provides("FontExtensions#deriveFontWithFeatures")
+    private static Font deriveFont(Font font, String... features) {
+        if (features == null || features.length == 0) return new Font(font, null);
+        for (String f : features) validateFeature(f);
+        return new Font(font, Arrays.copyOf(features, features.length));
+    }
+
+    /**
+     * Returns a list of OpenType's features enabled on the current Font.
+     * @return array of enabled OpenType's features
+     */
+    @JBRApi.Provides("FontExtensions")
+    private static String[] getEnabledFeatures(Font font) {
+        return font.featureArray == null ? new String[0] : Arrays.copyOf(font.featureArray, font.featureArray.length);
     }
 
     /**
@@ -2482,32 +2632,21 @@ public class Font implements java.io.Serializable
                                                 (limit - beginIndex));
         }
 
-        // this code should be in textlayout
-        // quick check for simple text, assume GV ok to use if simple
-
-        boolean simple = values == null ||
-            (values.getKerning() == 0
-             && values.getLigatures() == 0
-             && values.getTracking() == 0
-             && values.getBaselineTransform() == null);
-        if (simple) {
-            simple = ! FontUtilities.isComplexText(chars, beginIndex, limit);
-        }
-
-        if (simple || ((limit - beginIndex) == 0)) {
-            FontDesignMetrics metrics = FontDesignMetrics.getMetrics(this, frc);
-            return metrics.getSimpleBounds(chars, beginIndex, limit-beginIndex);
-        } else {
-            // need char array constructor on textlayout
-            String str = new String(chars, beginIndex, limit - beginIndex);
-            TextLayout tl = new TextLayout(str, this, frc);
-            return new Rectangle2D.Float(0, -tl.getAscent(), tl.getAdvance(),
-                                         tl.getAscent() + tl.getDescent() +
-                                         tl.getLeading());
-        }
+        FontDesignMetrics metrics = FontDesignMetrics.getMetrics(this, frc);
+        return metrics.charsBounds(chars, beginIndex, limit - beginIndex);
     }
 
-   /**
+    /**
+     * Returns a list of OpenType's features supported by current Font.
+     * Implementation of such logic goes to HarfBuzz library.
+     * @return set of available OpenType's features
+     */
+    @JBRApi.Provides("FontExtensions")
+    private static Set<String> getAvailableFeatures(Font font) {
+        return SunLayoutEngine.getAvailableFeatures(FontUtilities.getFont2D(font));
+    }
+
+    /**
      * Returns the logical bounds of the characters indexed in the
      * specified {@link CharacterIterator} in the
      * specified {@code FontRenderContext}.  The logical bounds

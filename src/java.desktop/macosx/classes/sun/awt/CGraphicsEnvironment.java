@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2011, 2020, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2011, 2025, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -30,14 +30,23 @@ import java.awt.GraphicsConfiguration;
 import java.awt.GraphicsDevice;
 import java.awt.HeadlessException;
 import java.awt.Toolkit;
+import java.io.File;
+import java.lang.annotation.Native;
 import java.lang.ref.WeakReference;
+import java.security.AccessController;
+import java.security.PrivilegedAction;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.ListIterator;
 import java.util.Map;
 
+import sun.java2d.MacOSFlags;
 import sun.java2d.SunGraphicsEnvironment;
+import sun.java2d.metal.MTLGraphicsConfig;
+import sun.util.logging.PlatformLogger;
+
+import com.jetbrains.exported.JBRApi;
 
 /**
  * This is an implementation of a GraphicsEnvironment object for the default
@@ -48,6 +57,14 @@ import sun.java2d.SunGraphicsEnvironment;
  * @see GraphicsConfiguration
  */
 public final class CGraphicsEnvironment extends SunGraphicsEnvironment {
+
+    private static final PlatformLogger logger =
+            PlatformLogger.getLogger(CGraphicsEnvironment.class.getName());
+
+    @Native private final static int MTL_SUPPORTED = 0;
+    @Native private final static int MTL_NO_DEVICE = 1;
+    @Native private final static int MTL_NO_SHADER_LIB = 2;
+    @Native private final static int MTL_ERROR = 3;
 
     /**
      * Fetch an array of all valid CoreGraphics display identifiers.
@@ -65,9 +82,34 @@ public final class CGraphicsEnvironment extends SunGraphicsEnvironment {
      */
     public static void init() { }
 
+    @SuppressWarnings("removal")
+    private static final String mtlShadersLib = AccessController.doPrivileged(
+            (PrivilegedAction<String>) () ->
+                    System.getProperty("java.home", "") + File.separator +
+                            "lib" + File.separator + "shaders.metallib");
+
+    private static native int initMetal(String shaderLib);
+
     static {
         // Load libraries and initialize the Toolkit.
         Toolkit.getDefaultToolkit();
+        metalPipelineEnabled = false;
+        if (MacOSFlags.isMetalEnabled()) {
+            int res = initMetal(mtlShadersLib);
+            if (res != MTL_SUPPORTED) {
+                if (logger.isLoggable(PlatformLogger.Level.FINE)) {
+                    logger.fine("Cannot initialize Metal: " +
+                        switch (res) {
+                            case MTL_ERROR -> "Unexpected error.";
+                            case MTL_NO_DEVICE -> "No MTLDevice.";
+                            case MTL_NO_SHADER_LIB -> "No Metal shader library.";
+                            default -> "Unexpected error (" + res + ").";
+                    });
+                }
+            } else {
+                metalPipelineEnabled = true;
+            }
+        }
     }
 
     /**
@@ -83,6 +125,12 @@ public final class CGraphicsEnvironment extends SunGraphicsEnvironment {
      * Remove the instance's registration with CGDisplayRemoveReconfigurationCallback()
      */
     private native void deregisterDisplayReconfiguration(long context);
+
+    private static boolean metalPipelineEnabled;
+
+    public static boolean usingMetalPipeline() {
+        return metalPipelineEnabled;
+    }
 
     /** Available CoreGraphics displays. */
     private final Map<Integer, CGraphicsDevice> devices = new HashMap<>(5);
@@ -107,7 +155,13 @@ public final class CGraphicsEnvironment extends SunGraphicsEnvironment {
         }
 
         /* Populate the device table */
-        rebuildDevices();
+        initDevices();
+
+        if (LogDisplay.ENABLED) {
+            for (CGraphicsDevice gd : devices.values()) {
+                LogDisplay.ADDED.log(gd.getDisplayID(), gd.getBounds(), gd.getScaleFactor());
+            }
+        }
 
         /* Register our display reconfiguration listener */
         displayReconfigContext = registerDisplayReconfiguration();
@@ -116,27 +170,72 @@ public final class CGraphicsEnvironment extends SunGraphicsEnvironment {
         }
     }
 
-    /**
-     * Updates the list of devices and notify listeners.
-     */
-    private void rebuildDevices() {
-        initDevices();
-        displayChanged();
+    public static String getMtlShadersLibPath() {
+        return mtlShadersLib;
+    }
+
+    private void doNotifyListeners() {
+        // Do not notify devices, this was already done in initDevices.
+        displayChanger.notifyListeners();
     }
 
     /**
      * Called by the CoreGraphics Display Reconfiguration Callback.
      *
      * @param displayId CoreGraphics displayId
-     * @param removed   true if displayId was removed, false otherwise.
+     * @param flags CGDisplayChangeSummaryFlags flags as integer
      */
-    void _displayReconfiguration(int displayId, boolean removed) {
-        // we ignore the passed parameters and check removed devices ourself
-        // Note that it is possible that this callback is called when the
-        // monitors are not added nor removed, but when the video card is
-        // switched to/from the discrete video card, so we should try to map the
-        // old to the new devices.
-        rebuildDevices();
+    void _displayReconfiguration(int displayId, int flags) {
+        if (logger.isLoggable(PlatformLogger.Level.FINE)) {
+            logger.fine("CGraphicsEnvironment._displayReconfiguration({}): enter", displayId);
+        }
+        try {
+            // See CGDisplayChangeSummaryFlags
+            LogDisplay log = !LogDisplay.ENABLED ? null :
+                    (flags & (1 << 4)) != 0 ? LogDisplay.ADDED :
+                    (flags & (1 << 5)) != 0 ? LogDisplay.REMOVED : LogDisplay.CHANGED;
+            if (log == LogDisplay.REMOVED) {
+                CGraphicsDevice gd = devices.get(displayId);
+                log.log(displayId, gd != null ? gd.getBounds() : "UNKNOWN", gd != null ? gd.getScaleFactor() : Double.NaN);
+            }
+            // we ignore the passed parameters and check removed devices ourself
+            // Note that it is possible that this callback is called when the
+            // monitors are not added nor removed, but when the video card is
+            // switched to/from the discrete video card, so we should try to map the
+            // old to the new devices.
+            initDevices();
+            if (log != null && log != LogDisplay.REMOVED) {
+                CGraphicsDevice gd = devices.get(displayId);
+                log.log(displayId, gd != null ? gd.getBounds() : "UNKNOWN", gd != null ? gd.getScaleFactor() : Double.NaN);
+            }
+        } catch (RuntimeException re) {
+            logger.severe("CGraphicsEnvironment._displayReconfiguration: exception occurred: ", re);
+        }
+        if (logger.isLoggable(PlatformLogger.Level.FINE)) {
+            logger.fine("CGraphicsEnvironment._displayReconfiguration({}): exit", displayId);
+        }
+    }
+
+    /**
+     * Called by the CoreGraphics Display Reconfiguration Callback (once all displays processed = finished)
+     */
+    void _displayReconfigurationFinished() {
+        if (logger.isLoggable(PlatformLogger.Level.FINE)) {
+            logger.fine("CGraphicsEnvironment._displayReconfigurationFinished(): enter");
+        }
+        try {
+            doNotifyListeners();
+        } catch (RuntimeException re) {
+            logger.severe("CGraphicsEnvironment._displayReconfigurationFinished: exception occurred: ", re);
+        } finally {
+            // notify the metal pipeline after processing listeners:
+            if (CGraphicsEnvironment.usingMetalPipeline()) {
+                MTLGraphicsConfig.displayReconfigurationDone();
+            }
+        }
+        if (logger.isLoggable(PlatformLogger.Level.FINE)) {
+            logger.fine("CGraphicsEnvironment._displayReconfigurationFinished(): exit");
+        }
     }
 
     @Override
@@ -162,7 +261,14 @@ public final class CGraphicsEnvironment extends SunGraphicsEnvironment {
         // So, we initialize the main display first, then retrieve actual list
         // of displays, and then recheck the main display again.
         if (!old.containsKey(mainDisplayID)) {
-            old.put(mainDisplayID, new CGraphicsDevice(mainDisplayID));
+            try {
+                old.put(mainDisplayID, new CGraphicsDevice(mainDisplayID));
+            } catch (IllegalStateException e) {
+                if (logger.isLoggable(PlatformLogger.Level.FINE)) {
+                    logger.fine("Unable to initialize graphics device for displayID=" +
+                                mainDisplayID + " : " + e);
+                }
+            }
         }
 
         int[] displayIDs = getDisplayIDs();
@@ -171,8 +277,17 @@ public final class CGraphicsEnvironment extends SunGraphicsEnvironment {
             displayIDs = new int[]{mainDisplayID};
         }
         for (int id : displayIDs) {
-            devices.put(id, old.containsKey(id) ? old.remove(id)
-                                                : new CGraphicsDevice(id));
+            old.compute(id, (i, d) -> {
+                if (d != null && d.updateDevice()) {
+                    // Device didn't change -> reuse
+                    devices.put(i, d);
+                    return null;
+                } else {
+                    // Device changed -> create new
+                    devices.put(i, new CGraphicsDevice(i));
+                    return d;
+                }
+            });
         }
         // fetch the main display again, the old value might be outdated
         mainDisplayID = getMainDisplayID();
@@ -208,9 +323,12 @@ public final class CGraphicsEnvironment extends SunGraphicsEnvironment {
     }
 
     private CGraphicsDevice getSimilarDevice(CGraphicsDevice old) {
+        CGraphicsDevice sameId = devices.get(old.getDisplayID());
+        if (sameId != null) {
+            return sameId;
+        }
         for (CGraphicsDevice device : devices.values()) {
             if (device.getBounds().equals(old.getBounds())) {
-                // for now we will use the bounds only
                 return device;
             }
         }
@@ -257,14 +375,27 @@ public final class CGraphicsEnvironment extends SunGraphicsEnvironment {
         int numLogical = sLogicalFonts.length;
         int numOtherFonts = superFonts.length;
 
-        newFonts = new Font[numOtherFonts + numLogical];
-        System.arraycopy(superFonts,0,newFonts,numLogical,numOtherFonts);
+        newFonts = new Font[numOtherFonts + numLogical * 4];
+        System.arraycopy(superFonts, 0, newFonts, numLogical * 4, numOtherFonts);
 
         for (int i = 0; i < numLogical; i++)
         {
-            newFonts[i] = new Font(sLogicalFonts[i], Font.PLAIN, 1);
+            for (int j = 0; j < 4; j++)
+            {
+                newFonts[i * 4 + j] = new Font(sLogicalFonts[i], j, 1);
+            }
         }
         return newFonts;
     }
 
+    @JBRApi.Provides("GraphicsUtils#isBuiltinDisplay")
+    public static boolean isBuiltinDisplay(GraphicsDevice display) {
+        if (display instanceof CGraphicsDevice) {
+            CGraphicsDevice cgd = (CGraphicsDevice) display;
+            return isBuiltinDisplayNative(cgd.getDisplayID());
+        }
+        return false;
+    }
+
+    private static native boolean isBuiltinDisplayNative(int displayID);
 }

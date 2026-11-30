@@ -34,12 +34,15 @@ import java.awt.GraphicsEnvironment;
 import java.awt.Image;
 import java.awt.Rectangle;
 import java.awt.Transparency;
+import java.awt.event.ActionEvent;
+import java.awt.event.ActionListener;
 import java.awt.image.ColorModel;
 import java.awt.image.DataBuffer;
 import java.awt.image.DirectColorModel;
 import java.awt.image.Raster;
 import java.awt.image.SampleModel;
 import java.awt.image.SinglePixelPackedSampleModel;
+import sun.awt.AWTAccessor;
 import sun.awt.SunHints;
 import sun.awt.image.DataBufferNative;
 import sun.awt.image.PixelConverter;
@@ -74,6 +77,8 @@ import sun.java2d.ScreenUpdateManager;
 import sun.java2d.StateTracker;
 import sun.java2d.SurfaceDataProxy;
 import sun.java2d.pipe.hw.ExtendedBufferCapabilities;
+
+import javax.swing.*;
 
 /**
  * This class describes a D3D "surface", that is, a region of pixels
@@ -178,6 +183,8 @@ public class D3DSurfaceData extends SurfaceData implements AccelSurface {
     private int swapEffect;
     private VSyncType syncType;
     private int backBuffersNum;
+    private Timer resizeTimer = null;
+    private boolean frameStatisticEnabled = false;
 
     private WritableRasterNative wrn;
 
@@ -257,6 +264,9 @@ public class D3DSurfaceData extends SurfaceData implements AccelSurface {
             initSurface();
         }
         setBlitProxyCache(gc.getSurfaceDataProxyCache());
+
+        frameStatisticEnabled = AWTAccessor.getWindowAccessor().countersEnabled(null);
+        D3DRenderQueue.setPresentStatistic(frameStatisticEnabled ? 1 : 0);
     }
 
     @Override
@@ -759,6 +769,17 @@ public class D3DSurfaceData extends SurfaceData implements AccelSurface {
         }
     }
 
+    /**
+     * Swaps the buffers of the D3D window surfaces within all region.
+     * If a D3D window surface is dirty or marked as lost, it will be swapped.
+     *
+     */
+    public static void displayAllBuffersContent() {
+        if (ScreenUpdateManager.getInstance() instanceof D3DScreenUpdateManager mgr) {
+            mgr.swapFullBuffers();
+        }
+    }
+
     static void swapBuffers(D3DSurfaceData sd,
                             final int x1, final int y1,
                             final int x2, final int y2)
@@ -767,7 +788,7 @@ public class D3DSurfaceData extends SurfaceData implements AccelSurface {
         D3DRenderQueue rq = D3DRenderQueue.getInstance();
         // swapBuffers can be called from the toolkit thread by swing, we
         // should detect this and prevent the deadlocks
-        if (D3DRenderQueue.isRenderQueueThread()) {
+        if (D3DRenderQueue.isQueueFlusherThread()) {
             if (!rq.tryLock()) {
                 // if we could not obtain the lock, repaint the area
                 // that was supposed to be swapped, and no-op this swap
@@ -805,7 +826,36 @@ public class D3DSurfaceData extends SurfaceData implements AccelSurface {
         } finally {
             rq.unlock();
         }
+
+        if (sd.frameStatisticEnabled) {
+            if (sd.getPeer().getTarget() instanceof Window window) {
+                switch (D3DRenderQueue.getFramePresentedStatus()) {
+                    case 1:
+                        AWTAccessor.getWindowAccessor().incrementCounter(window, "java2d.native.framesPresentRequested");
+                        break;
+                    case 0:
+                    default:
+                        AWTAccessor.getWindowAccessor().incrementCounter(window, "java2d.native.framesPresentFailed");
+                }
+            }
+        }
     }
+
+    private void replaceSurfaceDataDelayed() {
+        if (resizeTimer == null || resizeTimer.getDelay() < 0) {
+            resizeTimer = new Timer(50, new ActionListener() {
+                @Override
+                public void actionPerformed(ActionEvent e) {
+                    getPeer().replaceSurfaceDataLater();
+                }
+            });
+            resizeTimer.setRepeats(false);
+            resizeTimer.start();
+        } else {
+            resizeTimer.restart();
+        }
+    }
+
 
     /**
      * Returns destination Image associated with this SurfaceData.
@@ -1023,6 +1073,17 @@ public class D3DSurfaceData extends SurfaceData implements AccelSurface {
         public void markClean() {
             dirtyTracker = getStateTracker();
         }
+
+        /**
+         * Swaps the buffers of the D3D window surfaces within the specified region.
+         * If a D3D window surface is dirty or marked as lost, it will be swapped.
+         *
+         */
+        public void displayContent(int dx1, int dy1, int dx2, int dy2) {
+            if (ScreenUpdateManager.getInstance() instanceof D3DScreenUpdateManager mgr) {
+                mgr.swapBuffers(this, dx1, dy1, dx2, dy2);
+            }
+        }
     }
 
     /**
@@ -1036,4 +1097,32 @@ public class D3DSurfaceData extends SurfaceData implements AccelSurface {
      */
     public static native boolean updateWindowAccelImpl(long pd3dsd, long pData,
                                                        int w, int h);
+
+    /**
+     * Loads native image raster into surface.
+     *
+     * @param pRaster native pointer image raster with 8-bit RGBA color components packed into integer pixels.
+     * Note: The color data in this image is considered to be premultiplied with alpha.
+     * @param width width of image in pixels
+     * @param height height of image in pixels
+     * @param pRects native pointer to array of "dirty" rects, each rect is a sequence of four 32-bit integers: x, y, width, heigth
+     * Note: can be null (then whole image used)
+     * @param rectsCount count of "dirty" rects (if 0 then whole image used)
+     */
+    @Override
+    protected void loadNativeRaster(long pRaster, int width, int height, long pRects, int rectsCount) {
+        D3DRenderQueue rq = D3DRenderQueue.getInstance();
+        rq.lock();
+        try {
+            // make sure we have a current context before uploading
+            // the sysmem data to the texture object
+            D3DContext.setScratchSurface(getContext());
+            rq.flushAndInvokeNow(() -> loadNativeRasterWithRects(getNativeOps(), pRaster, width, height, pRects, rectsCount));
+        } finally {
+            rq.unlock();
+        }
+        markDirty();
+    }
+
+    private static native boolean loadNativeRasterWithRects(long pData, long pRaster, int width, int height, long pRects, int rectsCount);
 }

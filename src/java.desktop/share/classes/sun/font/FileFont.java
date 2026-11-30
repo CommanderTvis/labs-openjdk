@@ -92,6 +92,10 @@ public abstract class FileFont extends PhysicalFont {
      */
     protected abstract void close();
 
+    // for Windows only
+    byte getSupportedCharset() {
+        return 1; // DEFAULT_CHARSET
+    }
 
     /*
      * This is the public interface. The subclasses need to implement
@@ -216,12 +220,13 @@ public abstract class FileFont extends PhysicalFont {
         }
     }
 
-    GeneralPath getGlyphVectorOutline(long pScalerContext, int[] glyphs, int numGlyphs, float x, float y) {
+    public GlyphRenderData getGlyphRenderData(long pScalerContext, int glyphCode,
+                                              float x, float y) {
         try {
-            return getScaler().getGlyphVectorOutline(pScalerContext, glyphs, numGlyphs, x, y);
+            return getScaler().getGlyphRenderData(pScalerContext, glyphCode, x, y);
         } catch (FontScalerException fe) {
             scaler = FontScaler.getNullScaler();
-            return getGlyphVectorOutline(pScalerContext, glyphs, numGlyphs, x, y);
+            return getGlyphRenderData(pScalerContext, glyphCode, x, y);
         }
     }
 

@@ -51,17 +51,19 @@
 
 static MTLRenderPipelineDescriptor * templateRenderPipelineDesc = nil;
 static MTLRenderPipelineDescriptor * templateTexturePipelineDesc = nil;
+static MTLRenderPipelineDescriptor * templateColorTexturePipelineDesc = nil;
 static MTLRenderPipelineDescriptor * templateAATexturePipelineDesc = nil;
 static MTLRenderPipelineDescriptor * templateLCDPipelineDesc = nil;
 static MTLRenderPipelineDescriptor * templateAAPipelineDesc = nil;
 static void
 setTxtUniforms(MTLContext *mtlc, int color, id <MTLRenderCommandEncoder> encoder, int interpolation, bool repeat,
-               jfloat extraAlpha, const SurfaceRasterFlags *srcFlags, int mode);
+               jfloat extraAlpha, const SurfaceRasterFlags *srcFlags, int mode,
+               bool gmcText, bool useMaskColor);
 
 static void initTemplatePipelineDescriptors() {
     if (templateRenderPipelineDesc != nil && templateTexturePipelineDesc != nil &&
-        templateAATexturePipelineDesc != nil && templateLCDPipelineDesc != nil &&
-        templateAAPipelineDesc != nil)
+        templateColorTexturePipelineDesc != nil && templateAATexturePipelineDesc != nil &&
+        templateLCDPipelineDesc != nil && templateAAPipelineDesc != nil)
         return;
 
     MTLVertexDescriptor *vertDesc = [[MTLVertexDescriptor new] autorelease];
@@ -95,6 +97,9 @@ static void initTemplatePipelineDescriptors() {
 
     templateAATexturePipelineDesc = [templateTexturePipelineDesc copy];
     templateAATexturePipelineDesc.label = @"template_aa_texture";
+
+    templateColorTexturePipelineDesc = [templateTexturePipelineDesc copy];
+    templateColorTexturePipelineDesc.label = @"template_col_texture";
 
     templateLCDPipelineDesc = [MTLRenderPipelineDescriptor new];
     templateLCDPipelineDesc.sampleCount = 1;
@@ -212,30 +217,42 @@ jint _color;
     NSString *fragShader = @"frag_col";
 
     if (renderOptions->isTexture) {
+        bool gmcText = NO;
+        bool colorBuffer = YES;
         vertShader = @"vert_txt";
         fragShader = @"frag_txt";
-        rpDesc = [[templateTexturePipelineDesc copy] autorelease];
+        rpDesc = templateTexturePipelineDesc;
+
         if (renderOptions->isAA) {
             fragShader = @"aa_frag_txt";
-            rpDesc = [[templateAATexturePipelineDesc copy] autorelease];
+            rpDesc = templateAATexturePipelineDesc;
+            colorBuffer = NO;
         }
-        if (renderOptions->isText) {
-            fragShader = @"frag_text";
+        if (renderOptions->isGMCText) {
+            fragShader = @"frag_gmc_text";
+            gmcText = YES;
+            colorBuffer = NO;
         }
         if (renderOptions->isLCD) {
             vertShader = @"vert_txt_lcd";
             fragShader = @"lcd_color";
-            rpDesc = [[templateLCDPipelineDesc copy] autorelease];
+            rpDesc = templateLCDPipelineDesc;
+            colorBuffer = NO;
+        }
+        if (colorBuffer) {
+            vertShader = @"vert_txt_col";
+            fragShader = @"frag_txt_col";
+            rpDesc = templateColorTexturePipelineDesc;
         }
         setTxtUniforms(mtlc, _color, encoder,
                        renderOptions->interpolation, NO, [mtlc.composite getExtraAlpha],
-                       &renderOptions->srcFlags, 1);
+                       &renderOptions->srcFlags, 1, gmcText, colorBuffer);
     } else if (renderOptions->isAAShader) {
         vertShader = @"vert_col_aa";
         fragShader = @"frag_col_aa";
-        rpDesc = [[templateAAPipelineDesc copy] autorelease];
+        rpDesc = templateAAPipelineDesc;
     } else {
-        rpDesc = [[templateRenderPipelineDesc copy] autorelease];
+        rpDesc = templateRenderPipelineDesc;
     }
 
     [MTLColorPaint setPipelineState:encoder
@@ -266,17 +283,17 @@ jint _color;
     if (renderOptions->isTexture) {
         vertShader = @"vert_txt_xorMode";
         fragShader = @"frag_txt_xorMode";
-        rpDesc = [[templateTexturePipelineDesc copy] autorelease];
+        rpDesc = templateTexturePipelineDesc;
 
         setTxtUniforms(mtlc, col, encoder,
                        renderOptions->interpolation, NO, [mtlc.composite getExtraAlpha],
-                       &renderOptions->srcFlags, 1);
+                       &renderOptions->srcFlags, 1, NO, NO);
         [encoder setFragmentBytes:&xorColor length:sizeof(xorColor) atIndex:0];
 
         [encoder setFragmentTexture:dstOps->pTexture atIndex:1];
     } else {
         struct FrameUniforms uf = {RGBA_TO_V4(col)};
-        rpDesc = [[templateRenderPipelineDesc copy] autorelease];
+        rpDesc = templateRenderPipelineDesc;
 
         [encoder setVertexBytes:&uf length:sizeof(uf) atIndex:FrameUniformBuffer];
         [encoder setFragmentTexture:dstOps->pTexture atIndex:0];
@@ -402,9 +419,9 @@ jint _color;
     if (renderOptions->isTexture) {
         vertShader = @"vert_txt_grad";
         fragShader = @"frag_txt_grad";
-        rpDesc = [[templateTexturePipelineDesc copy] autorelease];
+        rpDesc = templateTexturePipelineDesc;
     } else {
-        rpDesc = [[templateRenderPipelineDesc copy] autorelease];
+        rpDesc = templateRenderPipelineDesc;
     }
 
     id <MTLRenderPipelineState> pipelineState = [pipelineStateStorage getPipelineState:rpDesc
@@ -426,7 +443,7 @@ jint _color;
     initTemplatePipelineDescriptors();
     NSString* vertShader = @"vert_grad_xorMode";
     NSString* fragShader = @"frag_grad_xorMode";
-    MTLRenderPipelineDescriptor *rpDesc = [[templateRenderPipelineDesc copy] autorelease];
+    MTLRenderPipelineDescriptor *rpDesc = templateRenderPipelineDesc;
     jint xorColor = (jint) [mtlc.composite getXorColor];
 
     struct GradFrameUniforms uf = {
@@ -530,9 +547,9 @@ jint _color;
     if (renderOptions->isTexture) {
         vertShader = @"vert_txt_grad";
         fragShader = @"frag_txt_lin_grad";
-        rpDesc = [[templateTexturePipelineDesc copy] autorelease];
+        rpDesc = templateTexturePipelineDesc;
     } else {
-        rpDesc = [[templateRenderPipelineDesc copy] autorelease];
+        rpDesc = templateRenderPipelineDesc;
     }
 
     struct LinGradFrameUniforms uf = {
@@ -694,9 +711,9 @@ jint _color;
     if (renderOptions->isTexture) {
         vertShader = @"vert_txt_grad";
         fragShader = @"frag_txt_rad_grad";
-        rpDesc = [[templateTexturePipelineDesc copy] autorelease];
+        rpDesc = templateTexturePipelineDesc;
     } else {
-        rpDesc = [[templateRenderPipelineDesc copy] autorelease];
+        rpDesc = templateRenderPipelineDesc;
     }
 
     struct RadGradFrameUniforms uf = {
@@ -802,15 +819,16 @@ jint _color;
     if (renderOptions->isTexture) {
         vertShader = @"vert_txt_tp";
         fragShader = @"frag_txt_tp";
-        rpDesc = [[templateTexturePipelineDesc copy] autorelease];
+        rpDesc = templateTexturePipelineDesc;
         [encoder setFragmentTexture:_paintTexture atIndex:1];
     } else {
-        rpDesc = [[templateRenderPipelineDesc copy] autorelease];
+        rpDesc = templateRenderPipelineDesc;
         [encoder setFragmentTexture:_paintTexture atIndex:0];
     }
     const SurfaceRasterFlags srcFlags = {_isOpaque, renderOptions->srcFlags.isPremultiplied};
-    setTxtUniforms(mtlc, 0, encoder, renderOptions->interpolation, YES, [mtlc.composite getExtraAlpha],
-                   &srcFlags, 0);
+    setTxtUniforms(mtlc, 0, encoder,
+                   renderOptions->interpolation, YES, [mtlc.composite getExtraAlpha],
+                   &srcFlags, 0, NO, NO);
 
     id <MTLRenderPipelineState> pipelineState = [pipelineStateStorage getPipelineState:rpDesc
                                                                         vertexShaderId:vertShader
@@ -831,7 +849,7 @@ jint _color;
     // Texture paint XOR mode rendering uses a tile based rendering using a SW pipe (similar to OGL)
     NSString* vertShader = @"vert_tp_xorMode";
     NSString* fragShader = @"frag_tp_xorMode";
-    MTLRenderPipelineDescriptor *rpDesc = [[templateRenderPipelineDesc copy] autorelease];
+    MTLRenderPipelineDescriptor *rpDesc = templateRenderPipelineDesc;
     jint xorColor = (jint) [mtlc.composite getXorColor];
 
     [encoder setVertexBytes:&_anchor length:sizeof(_anchor) atIndex:FrameUniformBuffer];
@@ -892,9 +910,48 @@ jint _color;
 
 static void
 setTxtUniforms(MTLContext *mtlc, int color, id <MTLRenderCommandEncoder> encoder, int interpolation, bool repeat,
-               jfloat extraAlpha, const SurfaceRasterFlags *srcFlags, int mode) {
-    struct TxtFrameUniforms uf = {RGBA_TO_V4(color), mode, srcFlags->isOpaque, extraAlpha};
-    [encoder setFragmentBytes:&uf length:sizeof(uf) atIndex:FrameUniformBuffer];
+               jfloat extraAlpha, const SurfaceRasterFlags *srcFlags, int mode,
+               bool gmcText, bool useMaskColor)
+{
+    if (gmcText) {
+        float ca = (((color) >> 24) & 0xFF)/255.0f;
+        float cr = (((color) >> 16) & (0xFF))/255.0f;
+        float cg = (((color) >> 8) & 0xFF)/255.0f;
+        float cb = ((color) & 0xFF)/255.0f;
+        // Convert from ARGB_PRE
+        if (ca > 0.0f) {
+            cr /= ca;
+            cg /= ca;
+            cb /= ca;
+        }
+        float inv_light_gamma = 1.666f;
+        float inv_dark_gamma = 0.333f;
+        float inv_light_exp = 0.454f;
+        float inv_dark_exp = 1.4f;
+
+        // calculate brightness of the fragment
+        float b = (cr/3.0f + cg/3.0f + cb/3.0f)*ca;
+
+        // adjust fragment coverage
+        float exp = inv_dark_exp*(1.0f - b) + inv_light_exp*b;
+
+        // adjust fragment color and alpha for alpha < 1.0
+        if (ca < 1.0f) {
+            float g = inv_dark_gamma*(1.0f - b) + inv_light_gamma*b;
+            cr = pow(cr, g);
+            cg = pow(cg, g);
+            cb = pow(cb, g);
+            ca = pow(ca, exp);
+        }
+
+        struct GMCFrameUniforms uf = {{cr, cg, cb, ca}, exp};
+        [encoder setFragmentBytes:&uf length:sizeof(uf) atIndex:FrameUniformBuffer];
+    } else {
+        struct TxtFrameUniforms uf =
+                {RGBA_TO_V4(color), mode, srcFlags->isOpaque, extraAlpha};
+        [encoder setFragmentBytes:&uf length:sizeof(uf) atIndex:FrameUniformBuffer];
+    }
+    [mtlc setUseMaskColor: useMaskColor ? JNI_TRUE : JNI_FALSE];
     [mtlc.samplerManager setSamplerWithEncoder:encoder interpolation:interpolation repeat:repeat];
 }
 
@@ -912,7 +969,7 @@ setTxtUniforms(MTLContext *mtlc, int color, id <MTLRenderCommandEncoder> encoder
     if (renderOptions->isTexture) {
         NSString * vertShader = @"vert_txt";
         NSString * fragShader = @"frag_txt";
-        MTLRenderPipelineDescriptor* rpDesc = [[templateTexturePipelineDesc copy] autorelease];
+        MTLRenderPipelineDescriptor* rpDesc = templateTexturePipelineDesc;
 
         NSObject *bufImgOp = [mtlc getBufImgOp];
         if (bufImgOp != nil) {
@@ -955,8 +1012,7 @@ setTxtUniforms(MTLContext *mtlc, int color, id <MTLRenderCommandEncoder> encoder
         } else {
             setTxtUniforms(mtlc, 0, encoder,
                            renderOptions->interpolation, NO, [mtlc.composite getExtraAlpha],
-                           &renderOptions->srcFlags, 0);
-
+                           &renderOptions->srcFlags, 0, NO, NO);
         }
         id <MTLRenderPipelineState> pipelineState = [pipelineStateStorage getPipelineState:rpDesc
                                                                             vertexShaderId:vertShader
@@ -971,7 +1027,7 @@ setTxtUniforms(MTLContext *mtlc, int color, id <MTLRenderCommandEncoder> encoder
                             context:mtlc
                       renderOptions:renderOptions
                pipelineStateStorage:pipelineStateStorage
-                             rpDesc:[[templateRenderPipelineDesc copy] autorelease]
+                             rpDesc:templateRenderPipelineDesc
                          vertShader:@"vert_col"
                          fragShader:@"frag_col"
                               color:0];
@@ -991,12 +1047,12 @@ setTxtUniforms(MTLContext *mtlc, int color, id <MTLRenderCommandEncoder> encoder
         jint xorColor = (jint) [mtlc.composite getXorColor];
         NSString * vertShader = @"vert_txt_xorMode";
         NSString * fragShader = @"frag_txt_xorMode";
-        MTLRenderPipelineDescriptor * rpDesc = [[templateTexturePipelineDesc copy] autorelease];
+        MTLRenderPipelineDescriptor * rpDesc = templateTexturePipelineDesc;
 
         const int col = 0 ^ xorColor;
         setTxtUniforms(mtlc, col, encoder,
                        renderOptions->interpolation, NO, [mtlc.composite getExtraAlpha],
-                       &renderOptions->srcFlags, 0);
+                       &renderOptions->srcFlags, 0, NO, NO);
         [encoder setFragmentBytes:&xorColor length:sizeof(xorColor) atIndex: 0];
 
         BMTLSDOps *dstOps = MTLRenderQueue_GetCurrentDestination();
@@ -1004,7 +1060,7 @@ setTxtUniforms(MTLContext *mtlc, int color, id <MTLRenderCommandEncoder> encoder
 
         setTxtUniforms(mtlc, 0, encoder,
                        renderOptions->interpolation, NO, [mtlc.composite getExtraAlpha],
-                       &renderOptions->srcFlags, 0);
+                       &renderOptions->srcFlags, 0, NO, NO);
 
         id <MTLRenderPipelineState> pipelineState = [pipelineStateStorage getPipelineState:rpDesc
                                                                             vertexShaderId:vertShader
@@ -1019,7 +1075,7 @@ setTxtUniforms(MTLContext *mtlc, int color, id <MTLRenderCommandEncoder> encoder
                             context:mtlc
                       renderOptions:renderOptions
                pipelineStateStorage:pipelineStateStorage
-                             rpDesc:[[templateRenderPipelineDesc copy] autorelease]
+                             rpDesc:templateRenderPipelineDesc
                          vertShader:@"vert_col"
                          fragShader:@"frag_col"
                               color:0];

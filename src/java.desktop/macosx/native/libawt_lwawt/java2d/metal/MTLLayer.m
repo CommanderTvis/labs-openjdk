@@ -23,53 +23,103 @@
  * questions.
  */
 
+#import <sys/sysctl.h>
+#import "PropertiesUtilities.h"
 #import "MTLGraphicsConfig.h"
 #import "MTLLayer.h"
 #import "ThreadUtilities.h"
 #import "LWCToolkit.h"
 #import "MTLSurfaceData.h"
 #import "JNIUtilities.h"
-#define KEEP_ALIVE_INC 4
-#define CV_DISPLAYLINK_FAIL_DELAY 1.0
-#define MAX_DISPLAYLINK_FAIL_COUNT 5
 
-@implementation MTLLayer
+#define MAX_DRAWABLE    3
+#define LAST_DRAWABLE   (MAX_DRAWABLE - 1)
 
+static jclass jc_JavaLayer = NULL;
+#define GET_MTL_LAYER_CLASS() \
+    GET_CLASS(jc_JavaLayer, "sun/java2d/metal/MTLLayer");
 
-@synthesize javaLayer;
-@synthesize ctx;
-@synthesize bufferWidth;
-@synthesize bufferHeight;
-@synthesize buffer;
-@synthesize topInset;
-@synthesize leftInset;
-@synthesize nextDrawableCount;
-@synthesize displayLink;
-@synthesize displayLinkCount;
-@synthesize displayLinkFailCount;
+#define TRACE_DISPLAY   TRACE_DISPLAY_ENABLED
 
-- (void) createDisplayLink {
-    CVReturn r = CVDisplayLinkCreateWithActiveCGDisplays(&displayLink);
-    if (r != kCVReturnSuccess) {
-        if (self.displayLinkFailCount >= MAX_DISPLAYLINK_FAIL_COUNT) {
-            J2dTraceLn(J2D_TRACE_ERROR,
-                "MTLLayer.createDisplayLink --- unable to create CVDisplayLink.");
-            self.displayLinkFailCount = 0;
-            return;
-        }
-        self.displayLinkFailCount++;
-        [self performSelector:@selector(createDisplayLink)
-                   withObject:nil
-                   afterDelay:CV_DISPLAYLINK_FAIL_DELAY];
-        return;
-    } else {
-        CVDisplayLinkSetOutputCallback(displayLink, &displayLinkCallback, (__bridge void*)self);
-        self.displayLinkCount = 0;
-        self.displayLinkFailCount = 0;
+const NSTimeInterval DF_BLIT_FRAME_TIME=1.0/120.0;
+
+extern BOOL isColorMatchingEnabled();
+
+BOOL isDisplaySyncEnabled() {
+    static int syncEnabled = -1;
+    if (syncEnabled == -1) {
+        JNIEnv *env = [ThreadUtilities getJNIEnvUncached];
+        if (env == NULL) return NO;
+        NSString *syncEnabledProp = [PropertiesUtilities javaSystemPropertyForKey:@"sun.java2d.metal.displaySync"
+                                                                          withEnv:env];
+        syncEnabled = [@"false" isCaseInsensitiveLike:syncEnabledProp] ? NO : YES;
+        J2dRlsTraceLn(J2D_TRACE_INFO, "MTLLayer_isDisplaySyncEnabled: %d", syncEnabled);
     }
+    return (BOOL)syncEnabled;
 }
 
-- (id) initWithJavaLayer:(jobject)layer
+BOOL MTLLayer_isM2CPU() {
+    static int m2CPU = -1;
+    if (m2CPU == -1) {
+        char cpuBrandDefaultStr[16];
+        char *cpuBrand = cpuBrandDefaultStr;
+        size_t len;
+        sysctlbyname("machdep.cpu.brand_string", NULL, &len, NULL, 0);
+        if (len >= sizeof(cpuBrandDefaultStr)) {
+            cpuBrand = malloc(len);
+        }
+        sysctlbyname("machdep.cpu.brand_string", cpuBrand, &len, NULL, 0);
+        m2CPU = strstr(cpuBrand, "M2") != NULL;
+
+        J2dRlsTraceLn(J2D_TRACE_INFO, "MTLLayer_isM2CPU: %d (%s)", m2CPU, cpuBrand);
+
+        if (cpuBrand != cpuBrandDefaultStr) {
+            free(cpuBrand);
+        }
+    }
+    return m2CPU;
+}
+
+BOOL MTLLayer_isSpansDisplays() {
+    static int spansDisplays = -1;
+    if (spansDisplays == -1) {
+        NSUserDefaults * defaults = [NSUserDefaults standardUserDefaults];
+        NSDictionary<NSString*,id> *spaces = [defaults persistentDomainForName:@"com.apple.spaces"];
+        spansDisplays = [(NSNumber*)[spaces valueForKey:@"spans-displays"] intValue];
+        J2dRlsTraceLn(J2D_TRACE_INFO, "MTLLayer_isSpansDisplays: %d", spansDisplays);
+    }
+    return spansDisplays;
+}
+
+BOOL MTLLayer_isExtraRedrawEnabled() {
+    static int redrawEnabled = -1;
+    if (redrawEnabled == -1) {
+        JNIEnv *env = [ThreadUtilities getJNIEnvUncached];
+        if (env == NULL) return NO;
+        NSString *syncEnabledProp = [PropertiesUtilities javaSystemPropertyForKey:@"sun.java2d.metal.extraRedraw"
+                                                                          withEnv:env];
+        redrawEnabled = [@"false" isCaseInsensitiveLike:syncEnabledProp] ? NO : -1;
+        if (redrawEnabled == -1) {
+            redrawEnabled = [@"true" isCaseInsensitiveLike:syncEnabledProp] ?
+                    YES : MTLLayer_isSpansDisplays() && MTLLayer_isM2CPU();
+        }
+        J2dRlsTraceLn(J2D_TRACE_INFO, "MTLLayer_isExtraRedrawEnabled: %d", redrawEnabled);
+    }
+    return (BOOL)redrawEnabled;
+}
+
+@implementation MTLLayer {
+    NSLock* _lock;
+}
+
++ (NSUInteger) getDrawableId:(id<MTLDrawable>)mtlDrawable {
+    if (@available(macOS 10.15.4, *)) {
+        return [mtlDrawable drawableID];
+    }
+    return -1;
+}
+
+- (id) initWithJavaLayer:(jobject)layer usePerfCounters:(jboolean)perfCountersEnabled
 {
     AWT_ASSERT_APPKIT_THREAD;
     // Initialize ourselves
@@ -77,7 +127,8 @@
     if (self == nil) return self;
 
     self.javaLayer = layer;
-
+    self.ctx = nil;
+    self.displayID = -1;
     self.contentsGravity = kCAGravityTopLeft;
 
     //Disable CALayer's default animation
@@ -85,6 +136,7 @@
                                     [NSNull null], @"anchorPoint",
                                     [NSNull null], @"bounds",
                                     [NSNull null], @"contents",
+                                    [NSNull null], @"cornerRadius",
                                     [NSNull null], @"contentsScale",
                                     [NSNull null], @"onOrderIn",
                                     [NSNull null], @"onOrderOut",
@@ -95,134 +147,272 @@
     [actions release];
     self.topInset = 0;
     self.leftInset = 0;
+
+    // Validation with MTL_DEBUG_LAYER=1 environment variable
+    // prohibits blit operations on to the drawable texture
+    // obtained from a MTLLayer with framebufferOnly=YES
     self.framebufferOnly = NO;
     self.nextDrawableCount = 0;
     self.opaque = YES;
-    [self createDisplayLink];
-
-    [[[NSWorkspace sharedWorkspace] notificationCenter]
-        addObserver : self
-           selector : @selector(onScreenSleep)
-               name : NSWorkspaceScreensDidSleepNotification object: NULL];
-
-    [[[NSWorkspace sharedWorkspace] notificationCenter]
-        addObserver : self
-           selector : @selector(onScreenWakeup)
-               name : NSWorkspaceScreensDidWakeNotification object: NULL];
-
+    self.redrawCount = 0;
+    if (@available(macOS 10.13, *)) {
+        self.displaySyncEnabled = isDisplaySyncEnabled();
+    }
+    if (@available(macOS 10.13.2, *)) {
+        self.maximumDrawableCount = MAX_DRAWABLE;
+    }
+    self.presentsWithTransaction = NO;
+    self.avgBlitFrameTime = DF_BLIT_FRAME_TIME;
+#if TRACE_DISPLAY_ON
+    self.avgNextDrawableTime = 0.0;
+    self.lastPresentedTime = 0.0;
+#endif
+    self.perfCountersEnabled = perfCountersEnabled ? YES : NO;
+    _lock = [[NSLock alloc] init];
     return self;
 }
 
-- (void) onScreenSleep {
-    J2dTraceLn(J2D_TRACE_VERBOSE, "MTLLayer.onScreenSleep ---  received screen sleep notification.");
-
-    [self stopDisplayLink];
-}
-
-- (void) onScreenWakeup {
-    J2dTraceLn(J2D_TRACE_VERBOSE, "MTLLayer.onScreenWakeup ---  received screen wakeup notification.");
-    [self stopDisplayLink];
-    CVDisplayLinkRelease(self.displayLink);
-    self.displayLink = nil;
-
-    [self createDisplayLink];
-
-    [self startDisplayLink];
-}
-
 - (void) blitTexture {
-    if (self.ctx == NULL || self.javaLayer == NULL || self.buffer == nil || self.ctx.device == nil) {
-        J2dTraceLn4(J2D_TRACE_VERBOSE,
-                    "MTLLayer.blitTexture: uninitialized (mtlc=%p, javaLayer=%p, buffer=%p, device=%p)", self.ctx,
-                    self.javaLayer, self.buffer, ctx.device);
-        [self stopDisplayLink];
+    if (self.ctx == NULL || self.javaLayer == NULL || self.buffer == NULL || *self.buffer == nil ||
+        self.ctx.device == nil)
+    {
+        J2dTraceLn(J2D_TRACE_VERBOSE,
+                   "MTLLayer.blitTexture: uninitialized (mtlc=%p, javaLayer=%p, buffer=%p, device=%p)", self.ctx,
+                   self.javaLayer, self.buffer, self.ctx.device);
+        [self stopRedraw:YES];
         return;
     }
 
-    if (self.nextDrawableCount != 0) {
-        return;
-    }
     @autoreleasepool {
-        if ((self.buffer.width == 0) || (self.buffer.height == 0)) {
-            J2dTraceLn(J2D_TRACE_VERBOSE, "MTLLayer.blitTexture: cannot create drawable of size 0");
-            [self stopDisplayLink];
+        // MTLDrawable pool barrier:
+        BOOL skipDrawable = YES;
+        [_lock lock];
+        @try {
+            if (self.nextDrawableCount < LAST_DRAWABLE) {
+                // increment used drawables to act as the CPU fence:
+                self.nextDrawableCount++;
+                skipDrawable = NO;
+            }
+        } @finally {
+            [_lock unlock];
+        }
+        if (skipDrawable) {
+            if (TRACE_DISPLAY) {
+                J2dRlsTraceLn(J2D_TRACE_VERBOSE, "[%.6lf] MTLLayer_blitTexture: skip drawable [skip blit] nextDrawableCount = %d",
+                              CACurrentMediaTime(), self.nextDrawableCount);
+            }
+            [self startRedrawIfNeeded];
             return;
         }
 
-        NSUInteger src_x = self.leftInset * self.contentsScale;
-        NSUInteger src_y = self.topInset * self.contentsScale;
-        NSUInteger src_w = self.buffer.width - src_x;
-        NSUInteger src_h = self.buffer.height - src_y;
+        // Perform blit:
+        // Decrement redrawCount:
+        [self stopRedraw:NO];
 
-        if (src_h <= 0 || src_w <= 0) {
-            J2dTraceLn(J2D_TRACE_VERBOSE, "MTLLayer.blitTexture: Invalid src width or height.");
-            [self stopDisplayLink];
-            return;
+        // try-finally block to ensure releasing the CPU fence (abort blit):
+        BOOL releaseFence = YES;
+        @try {
+            if (((*self.buffer).width == 0) || ((*self.buffer).height == 0)) {
+                J2dTraceLn(J2D_TRACE_VERBOSE, "MTLLayer.blitTexture: cannot create drawable of size 0");
+                return;
+            }
+
+            NSUInteger src_x = self.leftInset * self.contentsScale;
+            NSUInteger src_y = self.topInset * self.contentsScale;
+            NSUInteger src_w = (*self.buffer).width - src_x;
+            NSUInteger src_h = (*self.buffer).height - src_y;
+
+            if (src_h <= 0 || src_w <= 0) {
+                J2dTraceLn(J2D_TRACE_VERBOSE, "MTLLayer.blitTexture: Invalid src width or height.");
+                return;
+            }
+
+            id<MTLCommandBuffer> commandBuf = [self.ctx createBlitCommandBuffer];
+            if (commandBuf == nil) {
+                J2dTraceLn(J2D_TRACE_VERBOSE, "MTLLayer.blitTexture: commandBuf is null");
+                return;
+            }
+
+            // Acquire CAMetalDrawable without blocking:
+            const CFTimeInterval beforeDrawableTime = CACurrentMediaTime();
+            const id<CAMetalDrawable> mtlDrawable = [self nextDrawable];
+            if (mtlDrawable == nil) {
+                J2dTraceLn(J2D_TRACE_VERBOSE, "MTLLayer.blitTexture: nextDrawable is null");
+                return;
+            }
+            const CFTimeInterval nextDrawableTime = CACurrentMediaTime();
+            const CFTimeInterval nextDrawableLatency = (nextDrawableTime - beforeDrawableTime);
+
+            // rolling mean weight (lerp):
+            static const NSTimeInterval a = 0.25;
+
+            if (nextDrawableLatency > 0.0) {
+                if (self.perfCountersEnabled) {
+                    [self addStatCallback:1 value:1000.0 * nextDrawableLatency]; // See MTLLayer.STAT_NAMES[1]
+                }
+#if TRACE_DISPLAY_ON
+                self.avgNextDrawableTime = nextDrawableLatency * a + self.avgNextDrawableTime * (1.0 - a);
+
+            J2dRlsTraceLn(J2D_TRACE_VERBOSE,
+                          "[%.6lf] MTLLayer_blitTexture: drawable(%d) presented"
+                          " - nextDrawableLatency = %.3lf ms - average = %.3lf ms",
+                          CACurrentMediaTime(), [MTLLayer getDrawableId:mtlDrawable],
+                          1000.0 * nextDrawableLatency, 1000.0 * self.avgNextDrawableTime
+            );
+#endif
+            }
+            // Keep Fence from now:
+            releaseFence = NO;
+
+            id <MTLBlitCommandEncoder> blitEncoder = [commandBuf blitCommandEncoder];
+
+            [blitEncoder
+                    copyFromTexture:(isDisplaySyncEnabled()) ? (*self.buffer) : (*self.outBuffer)
+                    sourceSlice:0 sourceLevel:0
+                    sourceOrigin:MTLOriginMake(src_x, src_y, 0)
+                    sourceSize:MTLSizeMake(src_w, src_h, 1)
+                    toTexture:mtlDrawable.texture destinationSlice:0 destinationLevel:0
+                    destinationOrigin:MTLOriginMake(0, 0, 0)];
+            [blitEncoder endEncoding];
+
+            if (@available(macOS 10.15.4, *)) {
+                [self retain];
+                [mtlDrawable addPresentedHandler:^(id <MTLDrawable> drawable) {
+                    // note: called anyway even if drawable.present() not called!
+                    const CFTimeInterval presentedTime = drawable.presentedTime;
+                    if (presentedTime != 0.0) {
+                        if (self.perfCountersEnabled) {
+                            [self countFramePresentedCallback];
+                        }
+#if TRACE_DISPLAY_ON
+                        const CFTimeInterval now = CACurrentMediaTime();
+                        const CFTimeInterval presentedHandlerLatency = (now - nextDrawableTime);
+                        const CFTimeInterval frameInterval = (self.lastPresentedTime != 0.0) ? (presentedTime - self.lastPresentedTime) : -1.0;
+                        J2dRlsTraceLn(J2D_TRACE_VERBOSE,
+                                      "[%.6lf] MTLLayer_blitTexture_PresentedHandler: drawable(%d) presented"
+                                      " - presentedHandlerLatency = %.3lf ms frameInterval = %.3lf ms",
+                                      CACurrentMediaTime(), [MTLLayer getDrawableId:drawable],
+                                      1000.0 * presentedHandlerLatency, 1000.0 * frameInterval
+                        );
+                        self.lastPresentedTime = presentedTime;
+#endif
+                    } else {
+                        if (self.perfCountersEnabled) {
+                            [self countFrameDroppedCallback];
+                        }
+                        if (TRACE_DISPLAY) {
+                            const CFTimeInterval now = CACurrentMediaTime();
+                            const CFTimeInterval presentedHandlerLatency = (now - nextDrawableTime);
+                            J2dRlsTraceLn(J2D_TRACE_VERBOSE,
+                                          "[%.6lf] MTLLayer_blitTexture_PresentedHandler: drawable(%d) skipped"
+                                          " - presentedHandlerLatency = %.3lf ms",
+                                          CACurrentMediaTime(), [MTLLayer getDrawableId:drawable],
+                                          1000.0 * presentedHandlerLatency
+                            );
+                        }
+                    }
+                    [self release];
+                }];
+            }
+            // Present drawable:
+            NSUInteger drawableId = -1;
+            if (TRACE_DISPLAY) {
+                drawableId = [MTLLayer getDrawableId:mtlDrawable];
+                J2dRlsTraceLn(J2D_TRACE_INFO,
+                              "[%.6lf] MTLLayer.blitTexture: layer[%p] present drawable(%d)",
+                              CACurrentMediaTime(), self, drawableId);
+            }
+            if (isDisplaySyncEnabled()) {
+                [commandBuf presentDrawable:mtlDrawable];
+            } else {
+                if (@available(macOS 10.15.4, *)) {
+                    [commandBuf presentDrawable:mtlDrawable afterMinimumDuration:self.avgBlitFrameTime];
+                } else {
+                    [commandBuf presentDrawable:mtlDrawable];
+                }
+            }
+
+            [self retain];
+            [commandBuf addCompletedHandler:^(id <MTLCommandBuffer> commandbuf) {
+                // free drawable once processed:
+                [self freeDrawableCount];
+                if (@available(macOS 10.15.4, *)) {
+                    if (!isDisplaySyncEnabled()) {
+                        const NSTimeInterval gpuTime = commandBuf.GPUEndTime - commandBuf.GPUStartTime;
+                        self.avgBlitFrameTime = gpuTime * a + self.avgBlitFrameTime * (1.0 - a);
+                    }
+                }
+                [self release];
+            }];
+
+            [commandBuf commit];
+
+            if (TRACE_DISPLAY) {
+                J2dRlsTraceLn(J2D_TRACE_INFO,
+                              "[%.6lf] MTLLayer.blitTexture: layer[%p] commit with drawable(%d)",
+                              CACurrentMediaTime(), self, drawableId);
+            }
+        } @finally {
+            // try-finally block to ensure releasing the CPU fence:
+            if (releaseFence) {
+                // free drawable:
+                [self freeDrawableCount];
+
+                if (isDisplaySyncEnabled()) {
+                    // Increment redrawCount:
+                    [self startRedraw];
+                }
+            }
         }
+    }
+}
 
-        id<MTLCommandBuffer> commandBuf = [self.ctx createBlitCommandBuffer];
-        if (commandBuf == nil) {
-            J2dTraceLn(J2D_TRACE_VERBOSE, "MTLLayer.blitTexture: commandBuf is null");
-            [self stopDisplayLink];
-            return;
-        }
-        id<CAMetalDrawable> mtlDrawable = [self nextDrawable];
-        if (mtlDrawable == nil) {
-            J2dTraceLn(J2D_TRACE_VERBOSE, "MTLLayer.blitTexture: nextDrawable is null)");
-            [self stopDisplayLink];
-            return;
-        }
-        self.nextDrawableCount++;
-
-        id <MTLBlitCommandEncoder> blitEncoder = [commandBuf blitCommandEncoder];
-
-        [blitEncoder
-                copyFromTexture:self.buffer sourceSlice:0 sourceLevel:0
-                sourceOrigin:MTLOriginMake(src_x, src_y, 0)
-                sourceSize:MTLSizeMake(src_w, src_h, 1)
-                toTexture:mtlDrawable.texture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-        [blitEncoder endEncoding];
-
-        [commandBuf presentDrawable:mtlDrawable];
-        [commandBuf addCompletedHandler:^(id <MTLCommandBuffer> commandBuf) {
-            self.nextDrawableCount--;
-        }];
-
-        [commandBuf commit];
-
-        if (--self.displayLinkCount <= 0) {
-            self.displayLinkCount = 0;
-            [self stopDisplayLink];
-        }
+- (void) freeDrawableCount {
+    [_lock lock];
+    --self.nextDrawableCount;
+    [_lock unlock];
+    if (TRACE_DISPLAY) {
+        J2dRlsTraceLn(J2D_TRACE_VERBOSE, "[%.6lf] MTLLayer_freeDrawableCount: layer[%p] nextDrawableCount = %d",
+                      CACurrentMediaTime(), self, self.nextDrawableCount);
     }
 }
 
 - (void) dealloc {
-
-    [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:self];
-
+    if (TRACE_DISPLAY) {
+        J2dRlsTraceLn(J2D_TRACE_INFO, "MTLLayer.dealloc: layer[%p]", self);
+    }
     JNIEnv *env = [ThreadUtilities getJNIEnvUncached];
     (*env)->DeleteWeakGlobalRef(env, self.javaLayer);
     self.javaLayer = nil;
-    [self stopDisplayLink];
-    CVDisplayLinkRelease(self.displayLink);
-    self.displayLink = nil;
+    [self stopRedraw:YES];
+    self.buffer = NULL;
+    self.outBuffer = NULL;
+    [_lock release];
     [super dealloc];
 }
 
 - (void) blitCallback {
-
+    AWT_ASSERT_APPKIT_THREAD;
     JNIEnv *env = [ThreadUtilities getJNIEnv];
-    DECLARE_CLASS(jc_JavaLayer, "sun/java2d/metal/MTLLayer");
+    GET_MTL_LAYER_CLASS();
     DECLARE_METHOD(jm_drawInMTLContext, jc_JavaLayer, "drawInMTLContext", "()V");
 
     jobject javaLayerLocalRef = (*env)->NewLocalRef(env, self.javaLayer);
-    if ((*env)->IsSameObject(env, javaLayerLocalRef, NULL)) {
+    if (javaLayerLocalRef == NULL) {
         return;
     }
 
+    const CFTimeInterval beforeMethod = CACurrentMediaTime();
+
     (*env)->CallVoidMethod(env, javaLayerLocalRef, jm_drawInMTLContext);
     CHECK_EXCEPTION();
+
+    const CFTimeInterval drawInMTLContextLatency = (CACurrentMediaTime() - beforeMethod);
+    if (drawInMTLContextLatency > 0.0) {
+        if (self.perfCountersEnabled) {
+            [self addStatCallback:0 value:1000.0 * drawInMTLContextLatency]; // See MTLLayer.STAT_NAMES[0]
+        }
+    }
     (*env)->DeleteLocalRef(env, javaLayerLocalRef);
 }
 
@@ -233,34 +423,147 @@
     [super display];
 }
 
-- (void) redraw {
+- (void)startRedrawIfNeeded {
     AWT_ASSERT_APPKIT_THREAD;
-    [self setNeedsDisplay];
-}
-
-- (void) startDisplayLink {
-    if (!CVDisplayLinkIsRunning(self.displayLink)) {
-        CVDisplayLinkStart(self.displayLink);
-        J2dTraceLn(J2D_TRACE_VERBOSE, "MTLLayer_startDisplayLink");
-    }
-    displayLinkCount += KEEP_ALIVE_INC; // Keep alive displaylink counter
-}
-
-- (void) stopDisplayLink {
-    if (CVDisplayLinkIsRunning(self.displayLink)) {
-        CVDisplayLinkStop(self.displayLink);
-        J2dTraceLn(J2D_TRACE_VERBOSE, "MTLLayer_stopDisplayLink");
+    if (isDisplaySyncEnabled() && (self.redrawCount == 0)) {
+        [self.ctx startRedraw:self];
     }
 }
 
-CVReturn displayLinkCallback(CVDisplayLinkRef displayLink, const CVTimeStamp* now, const CVTimeStamp* outputTime, CVOptionFlags flagsIn, CVOptionFlags* flagsOut, void* displayLinkContext)
-{
-    J2dTraceLn(J2D_TRACE_VERBOSE, "MTLLayer_displayLinkCallback() called");
-    @autoreleasepool {
-        MTLLayer *layer = (__bridge MTLLayer *)displayLinkContext;
-        [layer performSelectorOnMainThread:@selector(redraw) withObject:nil waitUntilDone:NO];
+- (void)startRedraw {
+    if (isDisplaySyncEnabled()) {
+        if (self.ctx != nil) {
+            [ThreadUtilities performOnMainThreadNowOrLater:NO // critical
+                                                     block:^(){
+                [self.ctx startRedraw:self];
+            }];
+        }
+    } else {
+            [ThreadUtilities performOnMainThreadNowOrLater:NO // critical
+                                                     block:^(){
+            [self setNeedsDisplay];
+        }];
     }
-    return kCVReturnSuccess;
+}
+
+- (void)stopRedraw:(BOOL)force {
+    if (isDisplaySyncEnabled()) {
+        [self stopRedraw:self.ctx displayID:self.displayID force:force];
+    }
+}
+
+- (void) stopRedraw:(MTLContext*)mtlc displayID:(jint)displayID force:(BOOL)force {
+    if (isDisplaySyncEnabled()) {
+        if (force) {
+            self.redrawCount = 0;
+        }
+        if (mtlc != nil) {
+            [ThreadUtilities performOnMainThreadNowOrLater:NO // critical
+                                                     block:^(){
+                [mtlc stopRedraw:displayID layer:self];
+            }];
+        }
+    }
+}
+- (void) flushBuffer {
+    if (self.ctx == nil || self.buffer == NULL) {
+        return;
+    }
+    // Copy the rendered texture to the output buffer (blit later) using the render command queue:
+    id <MTLCommandBuffer> commandbuf = [self.ctx createCommandBuffer];
+    id <MTLBlitCommandEncoder> blitEncoder = [commandbuf blitCommandEncoder];
+    [blitEncoder
+            copyFromTexture:(*self.buffer) sourceSlice:0 sourceLevel:0
+               sourceOrigin:MTLOriginMake(0, 0, 0)
+                 sourceSize:MTLSizeMake((*self.buffer).width, (*self.buffer).height, 1)
+                  toTexture:(*self.outBuffer) destinationSlice:0 destinationLevel:0
+          destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [blitEncoder endEncoding];
+    [self retain];
+    [commandbuf addCompletedHandler:^(id <MTLCommandBuffer> commandBuf) {
+        [self startRedraw];
+        [self release];
+    }];
+    [commandbuf commit];
+}
+
+- (void)commitCommandBuffer:(MTLContext*)mtlc wait:(BOOL)waitUntilCompleted display:(BOOL)updateDisplay {
+    MTLCommandBufferWrapper * cbwrapper = [mtlc pullCommandBufferWrapper];
+
+    if (cbwrapper != nil) {
+        id <MTLCommandBuffer> commandbuf = [cbwrapper getCommandBuffer];
+
+        [self retain];
+        [commandbuf addCompletedHandler:^(id <MTLCommandBuffer> commandBuf) {
+            [cbwrapper release];
+            if (updateDisplay && isDisplaySyncEnabled()) {
+                if (TRACE_DISPLAY) {
+                    J2dRlsTraceLn(J2D_TRACE_VERBOSE, "[%.6lf] MTLLayer_commitCommandBuffer: CompletedHandler", CACurrentMediaTime());
+                }
+                // Ensure layer will be redrawn asap to display new content:
+                [ThreadUtilities performOnMainThread:@selector(startRedrawIfNeeded) on:self withObject:nil
+                                       waitUntilDone:NO useJavaModes:NO]; // critical
+            }
+            [self release];
+        }];
+
+        [commandbuf commit];
+
+        if (updateDisplay) {
+            if (isDisplaySyncEnabled()) {
+                [self startRedraw];
+            } else {
+                [self flushBuffer];
+            }
+        }
+        if (waitUntilCompleted && isDisplaySyncEnabled()) {
+           [commandbuf waitUntilCompleted];
+        }
+    } else if (updateDisplay) {
+        [self startRedraw];
+    }
+}
+
+- (void) countFramePresentedCallback {
+    // attach the current thread to the JVM if necessary, and get an env
+    JNIEnv* env = [ThreadUtilities getJNIEnvUncached];
+    GET_MTL_LAYER_CLASS();
+    DECLARE_METHOD(jm_countNewFrame, jc_JavaLayer, "countNewFrame", "()V");
+
+    jobject javaLayerLocalRef = (*env)->NewLocalRef(env, self.javaLayer);
+    if (javaLayerLocalRef != NULL) {
+        (*env)->CallVoidMethod(env, javaLayerLocalRef, jm_countNewFrame);
+        CHECK_EXCEPTION();
+        (*env)->DeleteLocalRef(env, javaLayerLocalRef);
+    }
+}
+
+- (void) addStatCallback:(int)type value:(double)value {
+    // attach the current thread to the JVM if necessary, and get an env
+    JNIEnv* env = [ThreadUtilities getJNIEnvUncached];
+    GET_MTL_LAYER_CLASS();
+    DECLARE_METHOD(jm_addStatFrame, jc_JavaLayer, "addStat", "(ID)V");
+
+    jobject javaLayerLocalRef = (*env)->NewLocalRef(env, self.javaLayer);
+    if (javaLayerLocalRef != NULL) {
+        (*env)->CallVoidMethod(env, javaLayerLocalRef, jm_addStatFrame, (jint)type, (jdouble)value);
+        CHECK_EXCEPTION();
+        (*env)->DeleteLocalRef(env, javaLayerLocalRef);
+    }
+}
+
+- (void) countFrameDroppedCallback {
+    // attach the current thread to the JVM if necessary, and get an env
+    JNIEnv* env = [ThreadUtilities getJNIEnvUncached];
+    GET_MTL_LAYER_CLASS();
+    DECLARE_METHOD(jm_countDroppedFrame, jc_JavaLayer, "countDroppedFrame", "()V");
+
+    jobject javaLayerLocalRef = (*env)->NewLocalRef(env, self.javaLayer);
+    if (javaLayerLocalRef != NULL) {
+        (*env)->CallVoidMethod(env, javaLayerLocalRef, jm_countDroppedFrame);
+        CHECK_EXCEPTION();
+        (*env)->DeleteLocalRef(env, javaLayerLocalRef);
+    }
 }
 @end
 
@@ -271,7 +574,7 @@ CVReturn displayLinkCallback(CVDisplayLinkRef displayLink, const CVTimeStamp* no
  */
 JNIEXPORT jlong JNICALL
 Java_sun_java2d_metal_MTLLayer_nativeCreateLayer
-(JNIEnv *env, jobject obj)
+(JNIEnv *env, jobject obj, jboolean perfCountersEnabled)
 {
     __block MTLLayer *layer = nil;
 
@@ -279,12 +582,15 @@ JNI_COCOA_ENTER(env);
 
     jobject javaLayer = (*env)->NewWeakGlobalRef(env, obj);
 
-    [ThreadUtilities performOnMainThreadWaiting:YES block:^(){
+    // Wait and ensure main thread creates the MTLLayer instance now:
+    [ThreadUtilities performOnMainThreadWaiting:YES useJavaModes:NO // critical
+                                          block:^(){
             AWT_ASSERT_APPKIT_THREAD;
-
-            layer = [[MTLLayer alloc] initWithJavaLayer: javaLayer];
+            layer = [[MTLLayer alloc] initWithJavaLayer: javaLayer usePerfCounters: perfCountersEnabled];
     }];
-
+    if (TRACE_DISPLAY) {
+        J2dRlsTraceLn(J2D_TRACE_INFO, "MTLLayer_nativeCreateLayer: created layer[%p]", layer);
+    }
 JNI_COCOA_EXIT(env);
 
     return ptr_to_jlong(layer);
@@ -299,19 +605,52 @@ Java_sun_java2d_metal_MTLLayer_validate
 
     if (surfaceData != NULL) {
         BMTLSDOps *bmtlsdo = (BMTLSDOps*) SurfaceData_GetOps(env, surfaceData);
-        layer.bufferWidth = bmtlsdo->width;
-        layer.bufferHeight = bmtlsdo->width;
-        layer.buffer = bmtlsdo->pTexture;
-        layer.ctx = ((MTLSDOps *)bmtlsdo->privOps)->configInfo->context;
-        layer.device = layer.ctx.device;
+        layer.buffer = &bmtlsdo->pTexture;
+        layer.outBuffer = &bmtlsdo->pOutTexture;
+
+        // Backup layer's context (device) and displayId to unregister if needed:
+        MTLContext* oldMtlc    = layer.ctx;
+        NSInteger oldDisplayID = layer.displayID;
+
+        MTLContext* newMtlc    = ((MTLSDOps *)bmtlsdo->privOps)->configInfo->context;
+        NSInteger newDisplayID = ((MTLSDOps *)bmtlsdo->privOps)->configInfo->displayID;
+
+        if (isDisplaySyncEnabled()) {
+            if (oldDisplayID != -1) {
+                if ((oldMtlc != newMtlc) || (oldDisplayID != newDisplayID)) {
+                    if (TRACE_DISPLAY_CHANGED) {
+                        J2dRlsTraceLn(J2D_TRACE_INFO, "MTLLayer_validate: layer[%p] mtlc/displayID changed: "
+                                                      "[%p - %d] => [%p - %d]",
+                                      layer, oldMtlc, oldDisplayID, newMtlc, newDisplayID);
+                    }
+                    // unregister with display link on old mtlc/display before updating layer's state:
+                    [layer stopRedraw:oldMtlc displayID:oldDisplayID force:YES];
+                }
+            }
+        }
+        // Update layer's context (device) and displayId:
+        layer.ctx       = newMtlc;
+        layer.device    = layer.ctx.device;
+        layer.displayID = newDisplayID;
         layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+
+        if (!isColorMatchingEnabled() && (layer.colorspace != nil)) {
+            // disable color matching:
+            layer.colorspace = nil;
+        }
+
         layer.drawableSize =
-            CGSizeMake(layer.buffer.width,
-                       layer.buffer.height);
-        [layer startDisplayLink];
+            CGSizeMake((*layer.buffer).width,
+                       (*layer.buffer).height);
+
+        if (isDisplaySyncEnabled()) {
+            [layer startRedraw];
+        } else {
+            [layer flushBuffer];
+        }
     } else {
         layer.ctx = NULL;
-        [layer stopDisplayLink];
+        [layer stopRedraw:YES];
     }
 }
 
@@ -325,7 +664,9 @@ Java_sun_java2d_metal_MTLLayer_nativeSetScale
     // this method where we need to change native texture size and layer's scale
     // in one call on appkit, otherwise we'll get window's contents blinking,
     // during screen-2-screen moving.
-    [ThreadUtilities performOnMainThreadWaiting:[NSThread isMainThread] block:^(){
+    // Ensure main thread changes the MTLLayer instance later:
+    [ThreadUtilities performOnMainThreadNowOrLater:NO // critical
+                                             block:^(){
         layer.contentsScale = scale;
     }];
     JNI_COCOA_EXIT(env);
@@ -345,15 +686,19 @@ Java_sun_java2d_metal_MTLLayer_blitTexture
 (JNIEnv *env, jclass cls, jlong layerPtr)
 {
     J2dTraceLn(J2D_TRACE_VERBOSE, "MTLLayer_blitTexture");
+    JNI_COCOA_ENTER(env);
     MTLLayer *layer = jlong_to_ptr(layerPtr);
     MTLContext * ctx = layer.ctx;
-    if (layer == NULL || ctx == NULL) {
-        J2dTraceLn(J2D_TRACE_VERBOSE, "MTLLayer_blit : Layer or Context is null");
-        [layer stopDisplayLink];
+    if (layer == nil || ctx == nil) {
+        J2dTraceLn(J2D_TRACE_VERBOSE, "MTLLayer_blitTexture : Layer or Context is null");
+        if (layer != nil) {
+            [layer stopRedraw:YES];
+        }
         return;
     }
 
     [layer blitTexture];
+    JNI_COCOA_EXIT(env);
 }
 
 JNIEXPORT void JNICALL
@@ -362,9 +707,11 @@ Java_sun_java2d_metal_MTLLayer_nativeSetOpaque
 {
     JNI_COCOA_ENTER(env);
 
-    MTLLayer *mtlLayer = OBJC(layerPtr);
-    [ThreadUtilities performOnMainThreadWaiting:NO block:^(){
-        [mtlLayer setOpaque:(opaque == JNI_TRUE)];
+    MTLLayer *layer = jlong_to_ptr(layerPtr);
+    // Ensure main thread changes the MTLLayer instance later:
+    [ThreadUtilities performOnMainThreadWaiting:NO useJavaModes:NO // critical
+                                          block:^(){
+        [layer setOpaque:(opaque == JNI_TRUE)];
     }];
 
     JNI_COCOA_EXIT(env);

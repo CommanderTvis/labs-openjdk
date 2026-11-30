@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 1996, 2024, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 1996, 2025, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -122,23 +122,23 @@ class CriticalSection {
 // lock/unlock actions
 
 #define CRITICAL_SECTION_ENTER(cs) { \
-    J2dTraceLn4(J2D_TRACE_VERBOSE2, \
-                "CS.Wait:  tid, cs, file, line = 0x%x, 0x%x, %s, %d", \
-                GetCurrentThreadId(), &(cs), __FILE__, __LINE__); \
+    J2dTraceLn(J2D_TRACE_VERBOSE2, \
+               "CS.Wait:  tid, cs, file, line = 0x%x, 0x%x, %s, %d", \
+               GetCurrentThreadId(), &(cs), __FILE__, __LINE__); \
     (cs).Enter(); \
-    J2dTraceLn4(J2D_TRACE_VERBOSE2, \
-                "CS.Enter: tid, cs, file, line = 0x%x, 0x%x, %s, %d", \
-                GetCurrentThreadId(), &(cs), __FILE__, __LINE__); \
+    J2dTraceLn(J2D_TRACE_VERBOSE2, \
+               "CS.Enter: tid, cs, file, line = 0x%x, 0x%x, %s, %d", \
+               GetCurrentThreadId(), &(cs), __FILE__, __LINE__); \
 }
 
 #define CRITICAL_SECTION_LEAVE(cs) { \
-    J2dTraceLn4(J2D_TRACE_VERBOSE2, \
-                "CS.Leave: tid, cs, file, line = 0x%x, 0x%x, %s, %d", \
-                GetCurrentThreadId(), &(cs), __FILE__, __LINE__); \
+    J2dTraceLn(J2D_TRACE_VERBOSE2, \
+               "CS.Leave: tid, cs, file, line = 0x%x, 0x%x, %s, %d", \
+               GetCurrentThreadId(), &(cs), __FILE__, __LINE__); \
     (cs).Leave(); \
-    J2dTraceLn4(J2D_TRACE_VERBOSE2, \
-                "CS.Left:  tid, cs, file, line = 0x%x, 0x%x, %s, %d", \
-                GetCurrentThreadId(), &(cs), __FILE__, __LINE__); \
+    J2dTraceLn(J2D_TRACE_VERBOSE2, \
+               "CS.Left:  tid, cs, file, line = 0x%x, 0x%x, %s, %d", \
+               GetCurrentThreadId(), &(cs), __FILE__, __LINE__); \
 }
 
 // Redefine WinAPI values related to touch input, if OS < Windows 7.
@@ -181,8 +181,24 @@ class CriticalSection {
     #define TOUCHEVENTF_NOCOALESCE      0x0020
     #define TOUCHEVENTF_PEN             0x0040
     #define TOUCHEVENTF_PALM            0x0080
+
+    /*
+    * Conversion of touch input coordinates to pixels
+    */
+    #define TOUCH_COORD_TO_PIXEL(l)         ((l) / 100)
 #endif
 
+#ifndef MOUSEEVENTF_FROMTOUCH_MASK
+#define MOUSEEVENTF_FROMTOUCH_MASK  0xFFFFFF00
+#endif
+
+#ifndef MOUSEEVENTF_FROMTOUCH
+#define MOUSEEVENTF_FROMTOUCH       0xFF515700
+#endif
+
+inline BOOL IsMouseEventFromTouch() {
+    return (::GetMessageExtraInfo() & MOUSEEVENTF_FROMTOUCH_MASK) == MOUSEEVENTF_FROMTOUCH;
+}
 /************************************************************************
  * AwtToolkit class
  */
@@ -216,6 +232,7 @@ public:
     void SetDynamicLayout(BOOL dynamic);
     BOOL IsDynamicLayoutSet();
     BOOL IsDynamicLayoutSupported();
+    BOOL IsActiveWindowTrackingEnabled();
     BOOL IsDynamicLayoutActive();
     BOOL areExtraMouseButtonsEnabled();
     void setExtraMouseButtonsEnabled(BOOL enable);
@@ -370,7 +387,7 @@ public:
 
     /* Return the current application icon. */
     HICON GetAwtIcon();
-    HICON GetAwtIconSm();
+    HICON GetAwtIconSm(void* pAwtWindow = NULL);
 
     // Calculate a wave-like value out of the integer 'value' and
     // the specified period.
@@ -423,6 +440,15 @@ public:
     static BOOL CALLBACK CommonPeekMessageFunc(MSG& msg);
     static BOOL activateKeyboardLayout(HKL hkl);
 
+    static INLINE BOOL AdjustWindowRectExForDpi(LPRECT lpRect, DWORD dwStyle, BOOL bMenu, DWORD dwExStyle, UINT dpi)
+    {
+        return lpAdjustWindowRectExForDpi != NULL ?
+               lpAdjustWindowRectExForDpi(lpRect, dwStyle, bMenu, dwExStyle, dpi) : ::AdjustWindowRectEx(lpRect, dwStyle, bMenu, dwExStyle);
+    }
+    static INLINE UINT GetDpiForWindow(HWND hwnd) {
+        return lpGetDpiForWindow != NULL ? lpGetDpiForWindow(hwnd) : 96;
+    }
+
     HANDLE m_waitEvent;
     volatile DWORD eventNumber;
     volatile BOOL isDnDSourceActive;
@@ -440,6 +466,7 @@ private:
     BOOL m_isActive; // set to FALSE at beginning of Dispose
     BOOL m_isDisposed; // set to TRUE at end of Dispose
     BOOL m_areExtraMouseButtonsEnabled;
+    BOOL m_active_window_tracking_mode_enabled;
 
     typedef BOOL (WINAPI *RegisterTouchWindowFunc)(HWND hWnd, ULONG ulFlags);
     typedef BOOL (WINAPI *GetTouchInputInfoFunc)(HTOUCHINPUT hTouchInput,
@@ -488,6 +515,9 @@ private:
 
     HANDLE m_inputMethodWaitEvent;
     LRESULT m_inputMethodData;
+
+    static AdjustWindowRectExForDpiFunc *lpAdjustWindowRectExForDpi;
+    static GetDpiForWindowFunc *lpGetDpiForWindow;
 
 /* track display changes - used by palette-updating code.
    This is a workaround for a windows bug that prevents
@@ -711,5 +741,7 @@ template<typename T> inline T* SafeCreate(T* &pArg) {
         return pNew;
     }
 }
+
+POINT ScreenToBottommostChild(HWND& w, LONG ncx, LONG ncy);
 
 #endif /* AWT_TOOLKIT_H */

@@ -53,10 +53,17 @@ import java.io.File;
 import java.io.FilenameFilter;
 import java.util.List;
 
+import com.jetbrains.desktop.JBRFileDialog;
 import sun.awt.AWTAccessor;
 import sun.java2d.pipe.Region;
+import sun.lwawt.LWWindowPeer;
+import sun.util.logging.PlatformLogger;
+
+import static com.jetbrains.desktop.JBRFileDialog.*;
 
 class CFileDialog implements FileDialogPeer {
+
+    private static final PlatformLogger log = PlatformLogger.getLogger("sun.lwawt.macosx.CFileDialog");
 
     private class Task implements Runnable {
 
@@ -64,7 +71,16 @@ class CFileDialog implements FileDialogPeer {
         public void run() {
             try {
                 boolean navigateApps = !Boolean.getBoolean("apple.awt.use-file-dialog-packages");
-                boolean chooseDirectories = Boolean.getBoolean("apple.awt.fileDialogForDirectories");
+
+                JBRFileDialog jbrDialog = JBRFileDialog.get(target);
+                boolean createDirectories = (jbrDialog.getHints() & CREATE_DIRECTORIES_HINT) != 0;
+                boolean chooseDirectories = (jbrDialog.getHints() & SELECT_DIRECTORIES_HINT) != 0;
+                boolean chooseFiles = (jbrDialog.getHints() & SELECT_FILES_HINT) != 0;
+                if (!chooseDirectories && !chooseFiles) { // Fallback to default
+                    boolean dir = Boolean.getBoolean("apple.awt.fileDialogForDirectories");
+                    chooseFiles = !dir;
+                    chooseDirectories = dir;
+                }
 
                 int dialogMode = target.getMode();
                 String title = target.getTitle();
@@ -72,12 +88,25 @@ class CFileDialog implements FileDialogPeer {
                     title = " ";
                 }
 
-                String[] userFileNames = nativeRunFileDialog(title,
+                Window owner = target.getOwner();
+
+                long ownerPtr = owner == null ?
+                        0L :
+                        ((CPlatformWindow) ((LWWindowPeer) AWTAccessor.getComponentAccessor().getPeer(owner))
+                                .getPlatformWindow()).executeGet(ptr -> ptr);
+
+                String[] userFileNames = nativeRunFileDialog(
+                        ownerPtr,
+                        title,
                         dialogMode,
+                        target.getModalityType().ordinal(),
                         target.isMultipleMode(),
                         navigateApps,
                         chooseDirectories,
+                        chooseFiles,
+                        createDirectories,
                         target.getFilenameFilter() != null,
+                        jbrDialog.fileFilterExtensions,
                         target.getDirectory(),
                         target.getFile());
 
@@ -85,7 +114,7 @@ class CFileDialog implements FileDialogPeer {
                 String file = null;
                 File[] files = null;
 
-                if (userFileNames != null) {
+                if (userFileNames != null && userFileNames.length > 0) {
                     // the dialog wasn't cancelled
                     int filesNumber = userFileNames.length;
                     files = new File[filesNumber];
@@ -146,6 +175,10 @@ class CFileDialog implements FileDialogPeer {
      * If the dialog doesn't have a file filter return true.
      */
     private boolean queryFilenameFilter(final String inFilename) {
+        if (!Boolean.getBoolean("awt.file.dialog.enable.filter")) {
+            return true;
+        }
+
         boolean ret = false;
 
         final FilenameFilter ff = target.getFilenameFilter();
@@ -155,14 +188,20 @@ class CFileDialog implements FileDialogPeer {
         if (!fileObj.isDirectory()) {
             File directoryObj = new File(fileObj.getParent());
             String nameOnly = fileObj.getName();
-            ret = ff.accept(directoryObj, nameOnly);
+            try {
+                ret = ff.accept(directoryObj, nameOnly);
+            } catch (Throwable e) {
+                log.warning("FilenameFilter call exception occurred", e);
+            }
         }
         return ret;
     }
 
-    private native String[] nativeRunFileDialog(String title, int mode,
+    private native String[] nativeRunFileDialog(
+            long ownerPtr, String title, int mode, int modality,
             boolean multipleMode, boolean shouldNavigateApps,
-            boolean canChooseDirectories, boolean hasFilenameFilter,
+            boolean canChooseDirectories, boolean canChooseFiles,
+            boolean canCreateDirectories, boolean hasFilenameFilter, String[] allowedFileTypes,
             String directory, String file);
 
     @Override

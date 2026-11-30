@@ -305,8 +305,9 @@ public final class XMenuBarPeer extends XBaseMenuWindow implements MenuBarPeer {
      */
     @Override
     protected Rectangle getSubmenuBounds(Rectangle itemBounds, Dimension windowSize) {
+        updateCurrentGraphicsConfiguration();
         Rectangle globalBounds = toGlobal(itemBounds);
-        Rectangle screenBounds = getCurrentGraphicsConfiguration().getBounds();
+        Rectangle screenBounds = graphicsConfig.getBounds();
         Rectangle res;
         res = fitWindowBelow(globalBounds, windowSize, screenBounds);
         if (res != null) {
@@ -528,25 +529,4 @@ public final class XMenuBarPeer extends XBaseMenuWindow implements MenuBarPeer {
         grabInput();
         selectItem(getFirstSelectableItem(), true);
     }
-
-    /*
-     * In previous version keys were handled in handleKeyPress.
-     * Now we override this function do disable F10 explicit
-     * processing. All processing is done using KeyEvent.
-     */
-    @Override
-    public void handleKeyPress(XEvent xev) {
-        XKeyEvent xkey = xev.get_xkey();
-        if (log.isLoggable(PlatformLogger.Level.FINE)) {
-            log.fine(xkey.toString());
-        }
-        if (isEventDisabled(xev)) {
-            return;
-        }
-        final Component currentSource = getEventSource();
-        //This is the only difference from XWindow.handleKeyPress
-        //Ancestor's function can invoke handleF10KeyPress here
-        handleKeyPress(xkey);
-    }
-
 } //class XMenuBarPeer

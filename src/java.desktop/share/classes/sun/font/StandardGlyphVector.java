@@ -877,6 +877,21 @@ public class StandardGlyphVector extends GlyphVector {
         return result;
     }
 
+    public GlyphRenderData getGlyphRenderData(float x, float y) {
+        setFRCTX();
+        initPositions();
+
+        GlyphRenderData result = new GlyphRenderData();
+        for (int i = 0, n = 0; i < glyphs.length; ++i, n += 2) {
+            float px = x + positions[n];
+            float py = y + positions[n+1];
+
+            getGlyphStrike(i).appendGlyphRenderData(glyphs[i], result, px, py);
+        }
+
+        return result;
+    }
+
     //////////////////////
     // StandardGlyphVector package private methods
     /////////////////////
@@ -1067,7 +1082,10 @@ public class StandardGlyphVector extends GlyphVector {
             if (oglyphs[i] == 0xFFFE || oglyphs[i] == 0xFFFF) {
                 vglyphs[i] = oglyphs[i];
             } else {
-                vglyphs[i] = font2D.getValidatedGlyphCode(oglyphs[i]);
+                vglyphs[i] = font2D.getValidatedGlyphCode(
+                        font2D instanceof CompositeFont comp ?
+                                comp.compositeGlyphCode(0, oglyphs[i]) :
+                                oglyphs[i]);
             }
         }
         return vglyphs;
@@ -1783,9 +1801,19 @@ public class StandardGlyphVector extends GlyphVector {
                 result = new Rectangle2D.Float();
                 result.setRect(strike.getGlyphOutlineBounds(glyphID)); // don't mutate cached rect
             } else {
-                GeneralPath gp = strike.getGlyphOutline(glyphID, 0, 0);
-                gp.transform(sgv.invdtx);
-                result = gp.getBounds2D();
+                final Rectangle2D.Float rect = strike.getGlyphOutlineBounds(glyphID);
+                if (!rect.isEmpty() && sgv.invdtx.getShearX() == 0 && sgv.invdtx.getShearY() == 0 &&
+                        sgv.invdtx.getScaleX() > 0 && sgv.invdtx.getScaleY() > 0) {
+                    result = new Rectangle2D.Float(
+                        (float)(rect.x*sgv.invdtx.getScaleX() + sgv.invdtx.getTranslateX()),
+                        (float)(rect.y*sgv.invdtx.getScaleY() + sgv.invdtx.getTranslateY()),
+                        (float)(rect.width*sgv.invdtx.getScaleX()),
+                        (float)(rect.height*sgv.invdtx.getScaleY()));
+                } else {
+                    GeneralPath gp = strike.getGlyphOutline(glyphID, 0, 0);
+                    gp.transform(sgv.invdtx);
+                    result = gp.getBounds2D();
+                }
             }
             /* Since x is the logical advance of the glyph to this point.
              * Because of the way that Rectangle.union is specified, this
@@ -1815,6 +1843,19 @@ public class StandardGlyphVector extends GlyphVector {
             }
             PathIterator iterator = gp.getPathIterator(null);
             result.append(iterator, false);
+        }
+
+        void appendGlyphRenderData(int glyphID, GlyphRenderData result, float x, float y) {
+            // !!! fontStrike needs a method for this.  For that matter, GeneralPath does.
+            GlyphRenderData grd;
+            if (sgv.invdtx == null) {
+                grd = strike.getGlyphRenderData(glyphID, x + dx, y + dy);
+            } else {
+                grd = strike.getGlyphRenderData(glyphID, 0, 0);
+                grd.transform(sgv.invdtx);
+                grd.transform(AffineTransform.getTranslateInstance(x + dx, y + dy));
+            }
+            result.merge(grd);
         }
     }
 

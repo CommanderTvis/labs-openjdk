@@ -31,6 +31,7 @@ import java.awt.Dimension;
 import java.awt.IllegalComponentStateException;
 import java.awt.KeyboardFocusManager;
 import java.awt.Point;
+import java.awt.Rectangle;
 import java.awt.Window;
 import java.awt.event.KeyEvent;
 import java.beans.PropertyChangeEvent;
@@ -57,6 +58,7 @@ import javax.accessibility.AccessibleTable;
 import javax.accessibility.AccessibleText;
 import javax.accessibility.AccessibleValue;
 import javax.swing.Icon;
+import javax.swing.JComboBox;
 import javax.swing.JComponent;
 import javax.swing.JEditorPane;
 import javax.swing.JLabel;
@@ -65,8 +67,10 @@ import javax.swing.JMenuItem;
 import javax.swing.JTextArea;
 import javax.swing.JList;
 import javax.swing.JPopupMenu;
+import javax.swing.JScrollPane;
 import javax.swing.JTree;
 import javax.swing.KeyStroke;
+import javax.swing.tree.TreePath;
 
 import sun.awt.AWTAccessor;
 import sun.lwawt.LWWindowPeer;
@@ -74,6 +78,7 @@ import sun.swing.SwingAccessor;
 
 class CAccessibility implements PropertyChangeListener {
     private static Set<String> ignoredRoles;
+    private static final int INVOKE_TIMEOUT_SECONDS = Integer.getInteger("sun.lwawt.macosx.CAccessibility.invokeTimeoutSeconds", 1);
 
     static {
         loadAWTLibrary();
@@ -81,8 +86,8 @@ class CAccessibility implements PropertyChangeListener {
 
     @SuppressWarnings("restricted")
     private static void loadAWTLibrary() {
-            // Need to load the native library for this code.
-            System.loadLibrary("awt");
+        // Need to load the native library for this code.
+        System.loadLibrary("awt");
     }
 
     static CAccessibility sAccessibility;
@@ -124,14 +129,14 @@ class CAccessibility implements PropertyChangeListener {
     private native void focusChanged();
 
     static <T> T invokeAndWait(final Callable<T> callable, final Component c) {
-        return invokeAndWait(callable, c, null);
+        return invokeAndWait(callable, c, (T)null);
     }
 
     static <T> T invokeAndWait(final Callable<T> callable, final Component c, final T defValue) {
         T value = null;
         if (c != null) {
             try {
-                value = LWCToolkit.invokeAndWait(callable, c);
+                value = LWCToolkit.invokeAndWait(callable, c, INVOKE_TIMEOUT_SECONDS);
             } catch (final Exception e) { e.printStackTrace(); }
         }
 
@@ -757,18 +762,58 @@ class CAccessibility implements PropertyChangeListener {
 
     // This method is called from the native
     // Each child takes up three entries in the array: one for itself, one for its role, and one for the recursion level
-    private static Object[] getChildrenAndRolesRecursive(final Accessible a, final Component c, final int whichChildren, final boolean allowIgnored, final int level) {
+    private static Object[] getChildrenAndRolesRecursive(final Accessible a, final Component c, final int whichChildren, final boolean allowIgnored) {
         if (a == null) return null;
         return invokeAndWait(new Callable<Object[]>() {
             public Object[] call() throws Exception {
                 ArrayList<Object> allChildren = new ArrayList<Object>();
+                Accessible at;
+                if (a instanceof CAccessible) {
+                    at = CAccessible.getSwingAccessible(a);
+                } else {
+                    at = a;
+                }
+
+                if (at instanceof JTree tree && tree.getAccessibleContext() instanceof AccessibleComponent aComp) {
+                    TreePath[] paths = null;
+                    if (whichChildren == JAVA_AX_ALL_CHILDREN || whichChildren == JAVA_AX_VISIBLE_CHILDREN) {
+                        int count = tree.getRowCount();
+                        paths = new TreePath[count];
+                        for (int i = 0; i < count; i++) {
+                            paths[i] = tree.getPathForRow(i);
+                        }
+                    } else if (whichChildren == JAVA_AX_SELECTED_CHILDREN) {
+                        paths = tree.getSelectionPaths();
+                    }
+                    if (paths != null) {
+                        for (TreePath path : paths) {
+                            Rectangle bounds = tree.getPathBounds(path);
+                            if (bounds == null) continue;
+
+                            Accessible node = aComp.getAccessibleAt(new Point(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2));
+                            if (node == null) continue;
+
+                            AccessibleContext ac = node.getAccessibleContext();
+                            if (ac == null) continue;
+
+                            if (whichChildren == JAVA_AX_VISIBLE_CHILDREN && !ac.getAccessibleStateSet().contains(AccessibleState.VISIBLE))
+                                continue;
+
+                            allChildren.add(node);
+                            allChildren.add(ac.getAccessibleRole());
+                            allChildren.add(String.valueOf(tree.isRootVisible() ? path.getPathCount() - 1 : path.getPathCount() - 2));
+                        }
+                        return allChildren.toArray();
+                    }
+                }
+
                 ArrayList<Object> currentLevelChildren = new ArrayList<Object>();
                 ArrayList<Accessible> parentStack = new ArrayList<Accessible>();
                 HashMap<Accessible, List<Object>> childrenOfParent = new HashMap<>();
                 parentStack.add(a);
                 ArrayList<Integer> indexses = new ArrayList<Integer>();
                 Integer index = 0;
-                int currentLevel = level;
+                int currentLevel = 0;
                 while (!parentStack.isEmpty()) {
                     Accessible p = parentStack.get(parentStack.size() - 1);
                     if (!childrenOfParent.containsKey(p)) {
@@ -802,9 +847,9 @@ class CAccessibility implements PropertyChangeListener {
                         continue;
                     }
 
-                    if ((cac.getAccessibleStateSet().contains(AccessibleState.SELECTED) && (whichChildren == JAVA_AX_SELECTED_CHILDREN)) ||
-                            (cac.getAccessibleStateSet().contains(AccessibleState.VISIBLE) && (whichChildren == JAVA_AX_VISIBLE_CHILDREN)) ||
-                            (whichChildren == JAVA_AX_ALL_CHILDREN)) {
+                    if ((whichChildren == JAVA_AX_SELECTED_CHILDREN && cac.getAccessibleStateSet().contains(AccessibleState.SELECTED)) ||
+                            (whichChildren == JAVA_AX_VISIBLE_CHILDREN && cac.getAccessibleStateSet().contains(AccessibleState.VISIBLE)) ||
+                            whichChildren == JAVA_AX_ALL_CHILDREN) {
                         allChildren.add(ca);
                         allChildren.add(role);
                         allChildren.add(String.valueOf(currentLevel));
@@ -1103,6 +1148,39 @@ class CAccessibility implements PropertyChangeListener {
                 }
                 return false;
             }
+        }, c);
+    }
+
+    private static boolean isComboBoxEditable(Accessible a, Component c) {
+        if (a == null) return false;
+
+        return invokeAndWait(new Callable<Boolean>() {
+            public Boolean call() throws Exception {
+                Accessible sa = CAccessible.getSwingAccessible(a);
+                if (sa instanceof JComboBox<?> comboBox) {
+                    return comboBox.isEditable();
+                }
+                return false;
+            }
+        }, c, false);
+    }
+
+    private static Accessible getScrollBar(Accessible a, Component c, int orientation) {
+        if (a == null) return null;
+
+        return invokeAndWait(() -> {
+            Accessible sa = CAccessible.getSwingAccessible(a);
+            if (sa instanceof JScrollPane scrollPane) {
+                // NSAccessibilityOrientationVertical
+                if (orientation == 1) {
+                    return scrollPane.getVerticalScrollBar();
+                }
+                // NSAccessibilityOrientationHorizontal
+                else if (orientation == 2) {
+                    return scrollPane.getHorizontalScrollBar();
+                }
+            }
+            return null;
         }, c);
     }
 }

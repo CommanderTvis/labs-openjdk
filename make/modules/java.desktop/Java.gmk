@@ -51,6 +51,8 @@ ifeq ($(call isTargetOs, macosx), true)
   EXCLUDES += \
       sun/awt/screencast \
       sun/awt/X11 \
+      sun/awt/wl \
+      sun/java2d/wl \
       sun/java2d/x11 \
       sun/java2d/jules \
       sun/java2d/xr \
@@ -115,6 +117,13 @@ endif
 
 ifeq ($(call isTargetOs, windows macosx), false)
   EXCLUDE_FILES += sun/awt/AWTCharset.java
+endif
+
+ifneq ($(VULKAN_ENABLED), true)
+  # The JBR API service is left out together with the classes it refers to, so that every class of
+  # the module links, which a native image that preserves the module requires.
+  EXCLUDE_FILES += $(wildcard $(TOPDIR)/src/java.desktop/*/classes/sun/java2d/vulkan/*.java) \
+      $(TOPDIR)/src/java.desktop/share/classes/com/jetbrains/desktop/Vulkan.java
 endif
 
 # These files do not appear in the build result of the old build. This

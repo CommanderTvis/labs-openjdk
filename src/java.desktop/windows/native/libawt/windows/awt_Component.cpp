@@ -33,6 +33,7 @@
 #include "jlong.h"
 #include "awt_AWTEvent.h"
 #include "awt_BitmapUtil.h"
+#include "awt_Clipboard.h"
 #include "awt_Component.h"
 #include "awt_Cursor.h"
 #include "awt_Dimension.h"
@@ -49,6 +50,7 @@
 #include "awt_Win32GraphicsDevice.h"
 #include "Hashtable.h"
 #include "ComCtl32Util.h"
+#include "AccessibleCaret.h"
 
 #include <Region.h>
 
@@ -63,6 +65,7 @@
 #include <java_awt_event_InputEvent.h>
 #include <java_awt_event_ActionEvent.h>
 #include <java_awt_event_InputMethodEvent.h>
+#include <sun_awt_event_TouchEvent.h>
 #include <sun_awt_windows_WInputMethod.h>
 #include <java_awt_event_MouseEvent.h>
 #include <java_awt_event_MouseWheelEvent.h>
@@ -84,15 +87,6 @@ static DCList activeDCList;
 static DCList passiveDCList;
 
 extern void CheckFontSmoothingSettings(HWND);
-
-extern "C" {
-    // Remember the input language has changed by some user's action
-    // (Alt+Shift or through the language icon on the Taskbar) to control the
-    // race condition between the toolkit thread and the AWT event thread.
-    // This flag remains TRUE until the next WInputMethod.getNativeLocale() is
-    // issued.
-    BOOL g_bUserHasChangedInputLang = FALSE;
-}
 
 BOOL AwtComponent::sm_suppressFocusAndActivation = FALSE;
 BOOL AwtComponent::sm_restoreFocusAndActivation = FALSE;
@@ -218,10 +212,11 @@ BOOL windowMoveLockHeld = FALSE;
 AwtComponent::AwtComponent()
 {
     m_mouseButtonClickAllowed = 0;
-    m_touchDownOccurred = FALSE;
-    m_touchUpOccurred = FALSE;
-    m_touchDownPoint.x = m_touchDownPoint.y = 0;
-    m_touchUpPoint.x = m_touchUpPoint.y = 0;
+
+    m_isTouchScroll = FALSE;
+    m_touchBeginPoint = {0, 0};
+    m_lastTouchPoint = {0, 0};
+
     m_callbacksEnabled = FALSE;
     m_hwnd = NULL;
 
@@ -768,6 +763,18 @@ jobject AwtComponent::FindHeavyweightUnderCursor(BOOL useCache) {
         if (comp != NULL) {
             INT nHittest = (INT)::SendMessage(hit, WM_NCHITTEST,
                                           0, MAKELPARAM(p.x, p.y));
+
+            if (AwtFrame::IsTitleBarHitTest(nHittest)) {
+                AwtWindow* window = comp->GetContainer();
+                if (window != NULL && !window->IsSimpleWindow() &&
+                    ((AwtFrame*) window)->HasCustomTitleBar()) {
+                    // In case of custom title bar, WindowFromPoint will return root frame, so search further
+                    ScreenToBottommostChild(hit, p.x, p.y);
+                    comp = AwtComponent::GetComponent(hit);
+                    if (comp != NULL) nHittest = HTCLIENT;
+                }
+            }
+
             /*
              * Fix for BugTraq ID 4304024.
              * Allow a non-default cursor only for the client area.
@@ -1285,6 +1292,7 @@ void SpyWinMessage(HWND hwnd, UINT message, LPCTSTR szComment) {
         WIN_MSG(WM_AWT_COMPONENT_HIDE)
         WIN_MSG(WM_AWT_COMPONENT_SETFOCUS)
         WIN_MSG(WM_AWT_WINDOW_SETACTIVE)
+        WIN_MSG(WM_AWT_WINDOW_TOFRONT)
         WIN_MSG(WM_AWT_LIST_SETMULTISELECT)
         WIN_MSG(WM_AWT_HANDLE_EVENT)
         WIN_MSG(WM_AWT_RESHAPE_COMPONENT)
@@ -1326,6 +1334,18 @@ void SpyWinMessage(HWND hwnd, UINT message, LPCTSTR szComment) {
 
 #endif /* SPY_MESSAGES */
 
+// consider making general function
+// T getClassStaticField(cls, field, default_val)
+static BOOL IsDefaultTouch()
+{
+    JNIEnv *env = (JNIEnv *)JNU_GetEnv(jvm, JNI_VERSION_1_2);
+    jclass cls = env->FindClass("sun/awt/event/TouchEvent");
+    CHECK_NULL_RETURN(cls, FALSE);
+    jfieldID fieldID = env->GetStaticFieldID(cls, "defaultTouchHandling", "Z");
+    CHECK_NULL_RETURN(fieldID, FALSE);
+    return static_cast<BOOL>(env->GetStaticBooleanField(cls, fieldID));
+}
+
 /*
  * Dispatch messages for this window class--general component
  */
@@ -1350,6 +1370,8 @@ LRESULT AwtComponent::WindowProc(UINT message, WPARAM wParam, LPARAM lParam)
     // resource hogging ::SetProp
         return (LRESULT)TRUE;
     }
+
+    static const BOOL PROCESS_TOUCH_EVENTS = !IsDefaultTouch();
 
     DWORD curPos = 0;
 
@@ -1560,6 +1582,12 @@ LRESULT AwtComponent::WindowProc(UINT message, WPARAM wParam, LPARAM lParam)
           }
           break;
       }
+      case WM_ACTIVATEAPP:
+          if (wParam == TRUE) {
+              // the window is being activated, let's check if we still own the clipboard
+              AwtClipboard::ExtraCheckOfOwnership();
+          }
+          break;
       case WM_MOUSEACTIVATE: {
           AwtWindow *window = GetContainer();
           if (window && window->IsFocusableWindow()) {
@@ -1570,7 +1598,7 @@ LRESULT AwtComponent::WindowProc(UINT message, WPARAM wParam, LPARAM lParam)
               window->AwtSetActiveWindow(TRUE, LOWORD(lParam)/*hittest*/);
           }
           mr = mrConsume;
-          retValue = MA_NOACTIVATE;
+          retValue = AwtToolkit::GetInstance().IsActiveWindowTrackingEnabled() ? MA_ACTIVATE : MA_NOACTIVATE;
           break;
       }
       case WM_CTLCOLORMSGBOX:
@@ -1608,8 +1636,39 @@ LRESULT AwtComponent::WindowProc(UINT message, WPARAM wParam, LPARAM lParam)
           mr = WmNcMouseUp(wParam, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), LEFT_BUTTON);
           break;
       case WM_NCRBUTTONDOWN:
-           mr = WmNcMouseDown(wParam, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), RIGHT_BUTTON);
-           break;
+      case WM_NCRBUTTONDBLCLK:
+          mr = WmNcMouseDown(wParam, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), RIGHT_BUTTON);
+          break;
+      case WM_NCRBUTTONUP:
+          mr = WmNcMouseUp(wParam, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), RIGHT_BUTTON);
+          break;
+      case WM_NCMBUTTONDOWN:
+      case WM_NCMBUTTONDBLCLK:
+          mr = WmNcMouseDown(wParam, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), MIDDLE_BUTTON);
+          break;
+      case WM_NCMBUTTONUP:
+          mr = WmNcMouseUp(wParam, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), MIDDLE_BUTTON);
+          break;
+      case WM_NCXBUTTONDOWN:
+      case WM_NCXBUTTONDBLCLK:
+          if (AwtToolkit::GetInstance().areExtraMouseButtonsEnabled()) {
+              int b = 0;
+              if (HIWORD(wParam) == 1) b = X1_BUTTON;
+              else if (HIWORD(wParam) == 2) b = X2_BUTTON;
+              if (b != 0) mr = WmNcMouseDown(LOWORD(wParam), GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), b);
+          }
+          break;
+      case WM_NCXBUTTONUP:
+          if (AwtToolkit::GetInstance().areExtraMouseButtonsEnabled()) {
+              int b = 0;
+              if (HIWORD(wParam) == 1) b = X1_BUTTON;
+              else if (HIWORD(wParam) == 2) b = X2_BUTTON;
+              if (b != 0) mr = WmNcMouseUp(LOWORD(wParam), GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), b);
+          }
+          break;
+      case WM_NCMOUSEMOVE:
+          mr = WmNcMouseMove(wParam, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+          break;
       case WM_LBUTTONUP:
           if (ignoreNextLBTNUP) {
               ignoreNextLBTNUP = FALSE;
@@ -1634,6 +1693,9 @@ LRESULT AwtComponent::WindowProc(UINT message, WPARAM wParam, LPARAM lParam)
       case WM_MOUSEHWHEEL:
       case WM_AWT_MOUSEENTER:
       case WM_AWT_MOUSEEXIT:
+          if (IsMouseEventFromTouch() && PROCESS_TOUCH_EVENTS) {
+              break;
+          }
           curPos = ::GetMessagePos();
           POINT myPos;
           myPos.x = GET_X_LPARAM(curPos);
@@ -1711,13 +1773,27 @@ LRESULT AwtComponent::WindowProc(UINT message, WPARAM wParam, LPARAM lParam)
           }
           break;
       case WM_TOUCH:
-          WmTouch(wParam, lParam);
-          break;
+          if (PROCESS_TOUCH_EVENTS) {
+              WmTouch(wParam, lParam);
+              break;
+          }
       case WM_SETCURSOR:
           mr = mrDoDefault;
-          if (LOWORD(lParam) == HTCLIENT) {
+          if (LOWORD(lParam) == HTCLIENT || AwtFrame::IsTitleBarHitTest(LOWORD(lParam))) {
               if (AwtComponent* comp =
                                     AwtComponent::GetComponent((HWND)wParam)) {
+                  if (AwtFrame::IsTitleBarHitTest(LOWORD(lParam))) {
+                      AwtWindow* window = comp->GetContainer();
+                      if (window == NULL || window->IsSimpleWindow() ||
+                          !((AwtFrame*) window)->HasCustomTitleBar()) break;
+                      // When custom title bar is enabled, WM_SETCURSOR is sent to root Frame, so find actual component under cursor
+                      HWND hwnd = (HWND) wParam;
+                      POINT p;
+                      ::GetCursorPos(&p);
+                      ScreenToBottommostChild(hwnd, p.x, p.y);
+                      comp = AwtComponent::GetComponent(hwnd);
+                      if (!comp) break;
+                  }
                   AwtCursor::UpdateCursor(comp);
                   mr = mrConsume;
               }
@@ -1796,9 +1872,6 @@ LRESULT AwtComponent::WindowProc(UINT message, WPARAM wParam, LPARAM lParam)
           ::ToAsciiEx(VK_SPACE, ::MapVirtualKey(VK_SPACE, 0),
                       keyboardState, &ignored, 0, GetKeyboardLayout());
 
-          // Set this flag to block ActivateKeyboardLayout from
-          // WInputMethod.activate()
-          g_bUserHasChangedInputLang = TRUE;
           CallProxyDefWindowProc(message, wParam, lParam, retValue, mr);
           break;
       }
@@ -1807,7 +1880,6 @@ LRESULT AwtComponent::WindowProc(UINT message, WPARAM wParam, LPARAM lParam)
                           "new = 0x%08X",
                           GetHWnd(), GetClassName(), (UINT)lParam);
           mr = WmInputLangChange(static_cast<UINT>(wParam), reinterpret_cast<HKL>(lParam));
-          g_bUserHasChangedInputLang = TRUE;
           CallProxyDefWindowProc(message, wParam, lParam, retValue, mr);
           // should return non-zero if we process this message
           retValue = 1;
@@ -1863,7 +1935,7 @@ LRESULT AwtComponent::WindowProc(UINT message, WPARAM wParam, LPARAM lParam)
           mr = WmNcPaint((HRGN)wParam);
           break;
       case WM_NCHITTEST:
-          mr = WmNcHitTest(LOWORD(lParam), HIWORD(lParam), retValue);
+          mr = WmNcHitTest(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), retValue);
           break;
 
       case WM_AWT_RESHAPE_COMPONENT: {
@@ -1948,6 +2020,10 @@ LRESULT AwtComponent::WindowProc(UINT message, WPARAM wParam, LPARAM lParam)
           retValue = (LRESULT)((AwtWindow*)this)->AwtSetActiveWindow((BOOL)wParam);
           mr = mrConsume;
           break;
+      case WM_AWT_WINDOW_TOFRONT:
+          ((AwtWindow*)this)->ToFront();
+          mr = mrConsume;
+          break;
 
       case WM_AWT_CREATE_PRINTED_PIXELS: {
           CreatePrintedPixelsStruct* cpps = (CreatePrintedPixelsStruct*)wParam;
@@ -1962,6 +2038,32 @@ LRESULT AwtComponent::WindowProc(UINT message, WPARAM wParam, LPARAM lParam)
           if (::IsWindow(AwtWindow::GetModalBlocker(GetHWnd()))) {
               mr = mrConsume;
           }
+          break;
+      }
+      case WM_GETOBJECT:
+      {
+          // We've got a WM_GETOBJECT message which was likely sent by an assistive tool.
+          // Therefore, we can start generating native caret accessibility events.
+          DWORD objId = static_cast<DWORD>(static_cast<DWORD_PTR>(lParam));
+          if (objId == OBJID_CLIENT) {
+              JNIEnv *env = (JNIEnv *) JNU_GetEnv(jvm, JNI_VERSION_1_2);
+              if (env != nullptr) {
+                  jclass cls = env->FindClass("sun/awt/windows/AccessibleCaretLocationNotifier");
+                  if (cls != nullptr) {
+                      jmethodID mid = env->GetStaticMethodID(cls, "startCaretNotifier", "(J)V");
+                      if (mid != nullptr) {
+                          env->CallStaticVoidMethod(cls, mid, reinterpret_cast<jlong>(GetHWnd()));
+                      }
+                  }
+              }
+          } else if (objId == OBJID_CARET) {
+              AccessibleCaret *caret = AccessibleCaret::getInstanceIfPresent();
+              if (caret != nullptr) {
+                  retValue = LresultFromObject(IID_IAccessible, wParam, caret);
+                  mr = mrConsume;
+              }
+          }
+          break;
       }
     }
 
@@ -2286,6 +2388,9 @@ MsgRouting AwtComponent::WmNcMouseDown(WPARAM hitTest, int x, int y, int button)
 MsgRouting AwtComponent::WmNcMouseUp(WPARAM hitTest, int x, int y, int button) {
     return mrDoDefault;
 }
+MsgRouting AwtComponent::WmNcMouseMove(WPARAM hitTest, int x, int y) {
+    return mrDoDefault;
+}
 
 MsgRouting AwtComponent::WmWindowPosChanging(LPARAM windowPos) {
     return mrDoDefault;
@@ -2296,34 +2401,97 @@ MsgRouting AwtComponent::WmWindowPosChanged(LPARAM windowPos) {
 
 void AwtComponent::WmTouch(WPARAM wParam, LPARAM lParam) {
     AwtToolkit& tk = AwtToolkit::GetInstance();
-    if (!tk.IsWin8OrLater() || !tk.IsTouchKeyboardAutoShowEnabled()) {
+    if (!tk.IsWin8OrLater()) {
         return;
     }
 
     UINT inputsCount = LOWORD(wParam);
     TOUCHINPUT* pInputs = new TOUCHINPUT[inputsCount];
-    if (pInputs != NULL) {
-        if (tk.TIGetTouchInputInfo((HTOUCHINPUT)lParam, inputsCount, pInputs,
-                sizeof(TOUCHINPUT)) != 0) {
-            for (UINT i = 0; i < inputsCount; i++) {
-                TOUCHINPUT ti = pInputs[i];
-                if (ti.dwFlags & TOUCHEVENTF_PRIMARY) {
-                    if (ti.dwFlags & TOUCHEVENTF_DOWN) {
-                        m_touchDownPoint.x = ti.x / 100;
-                        m_touchDownPoint.y = ti.y / 100;
-                        ::ScreenToClient(GetHWnd(), &m_touchDownPoint);
-                        m_touchDownOccurred = TRUE;
-                    } else if (ti.dwFlags & TOUCHEVENTF_UP) {
-                        m_touchUpPoint.x = ti.x / 100;
-                        m_touchUpPoint.y = ti.y / 100;
-                        ::ScreenToClient(GetHWnd(), &m_touchUpPoint);
-                        m_touchUpOccurred = TRUE;
-                    }
-                }
-            }
+    if (tk.TIGetTouchInputInfo((HTOUCHINPUT)lParam, inputsCount, pInputs,
+                               sizeof(TOUCHINPUT)) != 0) {
+        for (UINT i = 0; i < inputsCount; i++) {
+            WmTouchHandler(pInputs[i]);
         }
-        delete[] pInputs;
     }
+    delete[] pInputs;
+}
+
+BOOL AwtComponent::IsInsideTouchClickBoundaries(POINT p)
+{
+    return abs(p.x - m_touchBeginPoint.x) <= sun_awt_event_TouchEvent_CLICK_RADIUS &&
+           abs(p.y - m_touchBeginPoint.y) <= sun_awt_event_TouchEvent_CLICK_RADIUS;
+}
+
+POINT AwtComponent::TouchCoordsToLocal(LONG x, LONG y)
+{
+    POINT p{TOUCH_COORD_TO_PIXEL(x), TOUCH_COORD_TO_PIXEL(y)};
+    ::ScreenToClient(GetHWnd(), &p);
+    return p;
+}
+
+void AwtComponent::SendMouseWheelEventFromTouch(POINT p, jint modifiers, jint scrollType, jint pixels)
+{
+    SendMouseWheelEvent(java_awt_event_MouseEvent_MOUSE_WHEEL, ::JVM_CurrentTimeMillis(NULL, 0),
+                        p.x, p.y, modifiers, /*clickCount*/ 0, /*popupTrigger*/ JNI_FALSE,
+                         scrollType, /*scrollAmount*/ 1, pixels,
+                        static_cast<double>(pixels), /*msg*/ nullptr);
+}
+
+void AwtComponent::SendMouseEventFromTouch(jint id, POINT p, jint modifiers, jint clickCount, jint button)
+{
+    SendMouseEvent(id, ::JVM_CurrentTimeMillis(NULL, 0), p.x, p.y,
+                   modifiers, clickCount, /*popupTrigger*/ JNI_FALSE,
+                   button, /*msg*/ nullptr, /*causedByTouchEvent*/ TRUE);
+}
+
+void AwtComponent::SendButtonPressEventFromTouch(POINT p, jint modifiers)
+{
+    SendMouseEventFromTouch(java_awt_event_MouseEvent_MOUSE_MOVED, p, modifiers, 0, java_awt_event_MouseEvent_NOBUTTON);
+    SendMouseEventFromTouch(java_awt_event_MouseEvent_MOUSE_PRESSED, p, modifiers, 1, java_awt_event_MouseEvent_BUTTON1);
+    SendMouseEventFromTouch(java_awt_event_MouseEvent_MOUSE_RELEASED, p, modifiers, 1, java_awt_event_MouseEvent_BUTTON1);
+    SendMouseEventFromTouch(java_awt_event_MouseEvent_MOUSE_CLICKED, p, modifiers, 1, java_awt_event_MouseEvent_BUTTON1);
+}
+
+void AwtComponent::WmTouchHandler(const TOUCHINPUT& touchInput)
+{
+    // skip multitouch, remove after gesture support
+    if (!(touchInput.dwFlags & TOUCHEVENTF_PRIMARY)) {
+        return;
+    }
+
+    const jint modifiers = GetJavaModifiers();
+    const POINT p = TouchCoordsToLocal(touchInput.x, touchInput.y);
+
+    if (touchInput.dwFlags & TOUCHEVENTF_DOWN) {
+        m_touchBeginPoint = p;
+        m_isTouchScroll = FALSE;
+        SendMouseWheelEventFromTouch(p, modifiers, sun_awt_event_TouchEvent_TOUCH_BEGIN, 1);
+    } else if (touchInput.dwFlags & TOUCHEVENTF_MOVE) {
+        if (!m_isTouchScroll && IsInsideTouchClickBoundaries(p)) {
+            return;
+        }
+        m_isTouchScroll = TRUE;
+
+        const jint deltaY = ScaleDownY(static_cast<int>(m_lastTouchPoint.y - p.y));
+        if (deltaY != 0) {
+            const jint scrollModifiers = modifiers & ~java_awt_event_InputEvent_SHIFT_DOWN_MASK;
+            SendMouseWheelEventFromTouch(p, scrollModifiers, sun_awt_event_TouchEvent_TOUCH_UPDATE, deltaY);
+        }
+
+        const jint deltaX = ScaleDownX(static_cast<int>(m_lastTouchPoint.x - p.x));
+        if (deltaX != 0) {
+            const jint scrollModifiers = modifiers | java_awt_event_InputEvent_SHIFT_DOWN_MASK;
+            SendMouseWheelEventFromTouch(p, scrollModifiers, sun_awt_event_TouchEvent_TOUCH_UPDATE, deltaX);
+        }
+    } else if (touchInput.dwFlags & TOUCHEVENTF_UP) {
+        SendMouseWheelEventFromTouch(p, modifiers, sun_awt_event_TouchEvent_TOUCH_END, 1);
+
+        if (!m_isTouchScroll) {
+            SendButtonPressEventFromTouch(p, modifiers);
+        }
+    }
+
+    m_lastTouchPoint = p;
 }
 
 /* Double-click variables. */
@@ -2368,14 +2536,6 @@ MsgRouting AwtComponent::WmMouseDown(UINT flags, int x, int y, int button)
     m_mouseButtonClickAllowed |= GetButtonMK(button);
     lastTime = now;
 
-    BOOL causedByTouchEvent = FALSE;
-    if (m_touchDownOccurred &&
-        (abs(m_touchDownPoint.x - x) <= TOUCH_MOUSE_COORDS_DELTA) &&
-        (abs(m_touchDownPoint.y - y) <= TOUCH_MOUSE_COORDS_DELTA)) {
-        causedByTouchEvent = TRUE;
-        m_touchDownOccurred = FALSE;
-    }
-
     MSG msg;
     InitMessage(&msg, lastMessage, flags, MAKELPARAM(x, y), x, y);
 
@@ -2394,7 +2554,7 @@ MsgRouting AwtComponent::WmMouseDown(UINT flags, int x, int y, int button)
 
     SendMouseEvent(java_awt_event_MouseEvent_MOUSE_PRESSED, now, x, y,
                    GetJavaModifiers(), clickCount, JNI_FALSE,
-                   GetButton(button), &msg, causedByTouchEvent);
+                   GetButton(button), &msg, /*causedByTouchEvent*/ FALSE);
     /*
      * NOTE: this call is intentionally placed after all other code,
      * since AwtComponent::WmMouseDown() assumes that the cached id of the
@@ -2403,7 +2563,7 @@ MsgRouting AwtComponent::WmMouseDown(UINT flags, int x, int y, int button)
      * SetCapture() sends WM_CAPTURECHANGED and breaks that
      * assumption.
      */
-    SetDragCapture(flags);
+    if (!(flags & MK_NOCAPTURE)) SetDragCapture(flags);
 
     AwtWindow * owner = (AwtWindow*)GetComponent(GetTopLevelParentForWindow(GetHWnd()));
     if (AwtWindow::GetGrabbedWindow() != NULL && owner != NULL) {
@@ -2416,21 +2576,13 @@ MsgRouting AwtComponent::WmMouseDown(UINT flags, int x, int y, int button)
 
 MsgRouting AwtComponent::WmMouseUp(UINT flags, int x, int y, int button)
 {
-    BOOL causedByTouchEvent = FALSE;
-    if (m_touchUpOccurred &&
-        (abs(m_touchUpPoint.x - x) <= TOUCH_MOUSE_COORDS_DELTA) &&
-        (abs(m_touchUpPoint.y - y) <= TOUCH_MOUSE_COORDS_DELTA)) {
-        causedByTouchEvent = TRUE;
-        m_touchUpOccurred = FALSE;
-    }
-
     MSG msg;
     InitMessage(&msg, lastMessage, flags, MAKELPARAM(x, y), x, y);
 
     SendMouseEvent(java_awt_event_MouseEvent_MOUSE_RELEASED, ::JVM_CurrentTimeMillis(NULL, 0),
                    x, y, GetJavaModifiers(), clickCount,
                    (GetButton(button) == java_awt_event_MouseEvent_BUTTON3 ?
-                    TRUE : FALSE), GetButton(button), &msg, causedByTouchEvent);
+                    TRUE : FALSE), GetButton(button), &msg, /*causedByTouchEvent*/ FALSE);
     /*
      * If no movement, then report a click following the button release.
      * When WM_MOUSEUP comes to a window without previous WM_MOUSEDOWN,
@@ -2693,9 +2845,12 @@ AwtComponent::GetJavaModifiers()
     if (HIBYTE(::GetKeyState(VK_MENU)) != 0) {
         modifiers |= java_awt_event_InputEvent_ALT_DOWN_MASK;
     }
-    if (HIBYTE(::GetKeyState(VK_RMENU)) != 0) {
-        modifiers |= java_awt_event_InputEvent_ALT_GRAPH_DOWN_MASK;
-    }
+// Reverted fix of JDK-8041928: MouseEvent.getModifiersEx gives wrong result
+// Because it breaks AltGr shortcuts.
+// See IDEA-287559, JBR-4207 for more info.
+//    if (HIBYTE(::GetKeyState(VK_RMENU)) != 0) {
+//        modifiers |= java_awt_event_InputEvent_ALT_GRAPH_DOWN_MASK;
+//    }
     if (HIBYTE(::GetKeyState(VK_MBUTTON)) != 0) {
        modifiers |= java_awt_event_InputEvent_BUTTON2_DOWN_MASK;
     }
@@ -2948,6 +3103,22 @@ static DynamicKeyMapEntry dynamicKeyMapTable[] = {
     {0, 0}
 };
 
+static DynamicKeyMapEntry latinNonAlphaNumKeyMapTable[] = {
+    {0x00BA,  java_awt_event_KeyEvent_VK_SEMICOLON}, // VK_OEM_1
+    {0x00BB,  java_awt_event_KeyEvent_VK_EQUALS}, // VK_OEM_PLUS
+    {0x00BC,  java_awt_event_KeyEvent_VK_COMMA}, // VK_OEM_COMMA
+    {0x00BD,  java_awt_event_KeyEvent_VK_MINUS}, // VK_OEM_MINUS
+    {0x00BE,  java_awt_event_KeyEvent_VK_PERIOD}, // VK_OEM_PERIOD
+    {0x00BF,  java_awt_event_KeyEvent_VK_SLASH}, // VK_OEM_2
+    {0x00C0,  java_awt_event_KeyEvent_VK_DEAD_GRAVE}, // VK_OEM_3
+    {0x00DB,  java_awt_event_KeyEvent_VK_OPEN_BRACKET}, // VK_OEM_4
+    {0x00DC,  java_awt_event_KeyEvent_VK_BACK_SLASH}, // VK_OEM_5
+    {0x00DD,  java_awt_event_KeyEvent_VK_CLOSE_BRACKET}, // VK_OEM_6
+    {0x00DE,  java_awt_event_KeyEvent_VK_QUOTE}, // VK_OEM_7
+    {0x00DF,  java_awt_event_KeyEvent_VK_UNDEFINED}, // VK_OEM_8
+    {0x00E2,  java_awt_event_KeyEvent_VK_UNDEFINED}, // VK_OEM_102
+    {0, 0}
+};
 
 
 // Auxiliary tables used to fill the above dynamic table.  We first
@@ -3234,6 +3405,16 @@ void AwtComponent::JavaKeyToWindowsKey(UINT javaKey,
     return;
 }
 
+static BOOL UseLatinNonAlphaNumKeycodes()
+{
+    JNIEnv *env = (JNIEnv *)JNU_GetEnv(jvm, JNI_VERSION_1_2);
+    jclass cls = env->FindClass("sun/awt/event/KeyEventProcessing");
+    CHECK_NULL_RETURN(cls, TRUE);
+    jfieldID fieldID = env->GetStaticFieldID(cls, "useLatinNonAlphaNumKeycodes", "Z");
+    CHECK_NULL_RETURN(fieldID, TRUE);
+    return static_cast<BOOL>(env->GetStaticBooleanField(cls, fieldID));
+}
+
 UINT AwtComponent::WindowsKeyToJavaKey(UINT windowsKey, UINT modifiers, UINT character, BOOL isDeadKey)
 
 {
@@ -3275,6 +3456,16 @@ UINT AwtComponent::WindowsKeyToJavaKey(UINT windowsKey, UINT modifiers, UINT cha
     for (int i = 0; keyMapTable[i].windowsKey != 0; i++) {
         if (keyMapTable[i].windowsKey == windowsKey) {
             return keyMapTable[i].javaKey;
+        }
+    }
+
+    static const BOOL USE_LATIN_NON_ALPHA_NUM_KEYCODES = UseLatinNonAlphaNumKeycodes();
+    if (USE_LATIN_NON_ALPHA_NUM_KEYCODES) {
+        for (int i = 0; latinNonAlphaNumKeyMapTable[i].windowsKey != 0; i++) {
+            if (latinNonAlphaNumKeyMapTable[i].windowsKey == windowsKey &&
+                latinNonAlphaNumKeyMapTable[i].javaKey != java_awt_event_KeyEvent_VK_UNDEFINED) {
+                return latinNonAlphaNumKeyMapTable[i].javaKey;
+            }
         }
     }
 
@@ -3773,13 +3964,27 @@ MsgRouting AwtComponent::WmChar(UINT character, UINT repCnt, UINT flags,
     // i.e., it is the 13th bit of `flags' (which is HIWORD(lParam)).
     bool alt_is_down = (flags & (1<<13)) != 0;
 
-    // Fix for bug 4141621, corrected by fix for bug 6223726: Alt+space doesn't invoke system menu
-    // We should not pass this particular combination to Java.
-
-    if (system && alt_is_down) {
-        if (character == VK_SPACE) {
+    if (system) {
+        // Fix for bug 4141621, corrected by fix for bug 6223726: Alt+space doesn't invoke system menu
+        // We should not pass this particular combination to Java.
+        if ( alt_is_down && (character == VK_SPACE) ) {
             return mrDoDefault;
         }
+
+        // JBR-7157: Alt+Shift+Enter sends KEY_TYPED Event.
+        // Alt[+Shift]+letter generate input only as WM_SYSCHAR messages.
+        // We shouldn't treat them as real user input, according to MSDN: https://learn.microsoft.com/en-us/windows/win32/learnwin32/keyboard-input#character-messages.
+        //   > The WM_SYSCHAR message indicates a system character. As with WM_SYSKEYDOWN, you should generally pass
+        //   > this message directly to DefWindowProc. Otherwise, you may interfere with standard system commands.
+        //   > In particular, do not treat WM_SYSCHAR as text that the user has typed.
+        // In other words, we shouldn't generate KEY_TYPED events for WM_SYSCHAR messages.
+
+        // You can find below how the field is used, let's reset the state just-in-case.
+        m_PendingLeadByte = 0;
+
+        // JBR-7336 Any keyboard shortcut with Alt produces a Windows system sound.
+        // mrDoDefault here would lead to system beeps after any [Shift+]Alt+<letter/digit> keystrokes.
+        return mrConsume;
     }
 
     // If this is a WM_CHAR (non-system) message, then the Alt flag
@@ -3855,49 +4060,63 @@ void AwtComponent::SetCompositionWindow(RECT& r)
     ImmReleaseContext(hwnd, hIMC);
 }
 
-void AwtComponent::OpenCandidateWindow(int x, int y)
-{
+void AwtComponent::OpenCandidateWindow(
+    const int caretLeftX,
+    const int caretTopY,
+    const int caretRightX,
+    const int caretBottomY
+) {
     UINT bits = 1;
     POINT p = {0, 0}; // upper left corner of the client area
     HWND hWnd = ImmGetHWnd();
     if (!::IsWindowVisible(hWnd)) {
         return;
     }
+
     HWND hTop = GetTopLevelParentForWindow(hWnd);
     ::ClientToScreen(hTop, &p);
-    int sx = ScaleUpAbsX(x) - p.x;
-    int sy = ScaleUpAbsY(y) - p.y;
+    const int sCaretLeftX   = ScaleUpAbsX(caretLeftX)   - p.x;
+    const int sCaretTopY    = ScaleUpAbsY(caretTopY)    - p.y;
+    const int sCaretRightX  = ScaleUpAbsX(caretRightX)  - p.x;
+    const int sCaretBottomY = ScaleUpAbsY(caretBottomY) - p.y;
+
     if (!m_bitsCandType) {
-        SetCandidateWindow(m_bitsCandType, sx, sy);
+        SetCandidateWindow(m_bitsCandType, sCaretLeftX, sCaretTopY, sCaretRightX, sCaretBottomY);
         return;
     }
     for (int iCandType=0; iCandType<32; iCandType++, bits<<=1) {
         if ( m_bitsCandType & bits )
-            SetCandidateWindow(iCandType, sx, sy);
+            SetCandidateWindow(iCandType, sCaretLeftX, sCaretTopY, sCaretRightX, sCaretBottomY);
     }
 }
 
-void AwtComponent::SetCandidateWindow(int iCandType, int x, int y)
-{
+void AwtComponent::SetCandidateWindow(
+    const int iCandType,
+    const int caretLeftX,
+    const int caretTopY,
+    const int caretRightX,
+    const int caretBottomY
+) {
     HWND hwnd = ImmGetHWnd();
     HIMC hIMC = ImmGetContext(hwnd);
     if (hIMC) {
         CANDIDATEFORM cf;
         cf.dwStyle = CFS_CANDIDATEPOS;
         ImmGetCandidateWindow(hIMC, 0, &cf);
-        if (x != cf.ptCurrentPos.x || y != cf.ptCurrentPos.y) {
+        if (caretLeftX != cf.ptCurrentPos.x || caretBottomY != cf.ptCurrentPos.y) {
             cf.dwIndex = iCandType;
-            cf.dwStyle = CFS_CANDIDATEPOS;
-            cf.ptCurrentPos = {x, y};
-            cf.rcArea = {0, 0, 0, 0};
+            cf.dwStyle = CFS_EXCLUDE;
+            cf.ptCurrentPos = {caretLeftX, caretBottomY};
+            cf.rcArea = {caretLeftX, caretTopY, caretRightX, caretBottomY};
+
             ImmSetCandidateWindow(hIMC, &cf);
         }
         COMPOSITIONFORM cfr;
         cfr.dwStyle = CFS_POINT;
         ImmGetCompositionWindow(hIMC, &cfr);
-        if (x != cfr.ptCurrentPos.x || y != cfr.ptCurrentPos.y) {
+        if (caretLeftX != cfr.ptCurrentPos.x || caretBottomY != cfr.ptCurrentPos.y) {
             cfr.dwStyle = CFS_POINT;
-            cfr.ptCurrentPos = {x, y};
+            cfr.ptCurrentPos = {caretLeftX, caretBottomY};
             cfr.rcArea = {0, 0, 0, 0};
             ImmSetCompositionWindow(hIMC, &cfr);
         }
@@ -4603,8 +4822,16 @@ MsgRouting AwtComponent::WmNcPaint(HRGN hrgn)
     return mrDoDefault;
 }
 
-MsgRouting AwtComponent::WmNcHitTest(UINT x, UINT y, LRESULT &retVal)
+MsgRouting AwtComponent::WmNcHitTest(int x, int y, LRESULT &retVal)
 {
+    AwtWindow* window = GetContainer();
+    if (window == NULL || window->IsSimpleWindow()) return mrDoDefault;
+    AwtFrame* frame = (AwtFrame*)window;
+    if (frame->HasCustomTitleBar() &&
+        frame->WmNcHitTest(x, y, retVal) == mrConsume) {
+        retVal = HTTRANSPARENT;
+        return mrConsume;
+    }
     return mrDoDefault;
 }
 

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2011, 2017, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2011, 2024, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -237,7 +237,7 @@ static BOOL                sNeedsEnter;
     jobject    transferer = [self dataTransferer:env];
     jbyteArray data = nil;
 
-    if (transferer != NULL) {
+    if (transferer != NULL && fComponent != NULL) {
         GET_DT_CLASS_RETURN(NULL);
         DECLARE_METHOD_RETURN(convertDataMethod, DataTransfererClass, "convertData", "(Ljava/lang/Object;Ljava/awt/datatransfer/Transferable;JLjava/util/Map;Z)[B", NULL);
         data = (*env)->CallObjectMethod(env, transferer, convertDataMethod, fComponent, fTransferable, format, fFormatMap, (jboolean) TRUE);
@@ -593,7 +593,7 @@ static BOOL                sNeedsEnter;
 {
     AWT_ASSERT_NOT_APPKIT_THREAD;
 
-    [self performSelectorOnMainThread:@selector(doDrag) withObject:nil waitUntilDone:YES];
+    [ThreadUtilities performOnMainThread:@selector(doDrag) on:self withObject:nil waitUntilDone:YES];
 }
 
 /********************************  BEGIN NSDraggingSource Interface  ********************************/
@@ -744,8 +744,14 @@ JNI_COCOA_EXIT(env);
 // Also see +[CWindow convertAWTToCocoaScreenRect]
 // NSScreen-to-JavaScreen mapping:
 - (NSPoint) mapNSScreenPointToJavaWithOffset:(NSPoint)screenPoint {
-    NSRect mainR = [[[NSScreen screens] objectAtIndex:0] frame];
-    NSPoint point = NSMakePoint(screenPoint.x, mainR.size.height - (screenPoint.y));
+    NSScreen *primaryScreen = [[NSScreen screens] firstObject];
+    NSPoint point = NSMakePoint(0, 0);
+    if (primaryScreen == nil) {
+        return point;
+    }
+
+    NSRect mainR = [primaryScreen frame];
+    point = NSMakePoint(screenPoint.x, mainR.size.height - (screenPoint.y));
 
     // Adjust the point with the drag image offset to get the real mouse hotspot:
     // The point should remain in screen coordinates (as per DragSourceEvent.getLocation() documentation)

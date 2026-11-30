@@ -37,6 +37,7 @@ import java.awt.Graphics;
 import java.awt.GraphicsConfiguration;
 import java.awt.GraphicsDevice;
 import java.awt.GraphicsEnvironment;
+import java.awt.IllegalComponentStateException;
 import java.awt.Image;
 import java.awt.Insets;
 import java.awt.KeyboardFocusManager;
@@ -48,6 +49,8 @@ import java.awt.event.FocusEvent;
 import java.awt.event.WindowEvent;
 import java.awt.event.WindowListener;
 import java.awt.geom.AffineTransform;
+import java.awt.geom.Point2D;
+import java.awt.geom.Rectangle2D;
 import java.awt.image.DataBufferInt;
 import java.awt.peer.WindowPeer;
 import java.beans.PropertyChangeEvent;
@@ -55,6 +58,10 @@ import java.beans.PropertyChangeListener;
 import java.util.LinkedList;
 import java.util.List;
 
+import javax.swing.JRootPane;
+import javax.swing.RootPaneContainer;
+
+import com.jetbrains.exported.JBRApi;
 import sun.awt.AWTAccessor;
 import sun.awt.AppContext;
 import sun.awt.DisplayChangedListener;
@@ -64,6 +71,8 @@ import sun.awt.Win32GraphicsConfig;
 import sun.awt.Win32GraphicsDevice;
 import sun.awt.Win32GraphicsEnvironment;
 import sun.java2d.pipe.Region;
+
+import sun.java2d.SunGraphics2D;
 import sun.util.logging.PlatformLogger;
 
 import static sun.java2d.SunGraphicsEnvironment.toUserSpace;
@@ -74,6 +83,8 @@ public class WWindowPeer extends WPanelPeer implements WindowPeer,
 
     private static final PlatformLogger log = PlatformLogger.getLogger("sun.awt.windows.WWindowPeer");
     private static final PlatformLogger screenLog = PlatformLogger.getLogger("sun.awt.windows.screen.WWindowPeer");
+
+    public static final String WINDOW_CORNER_RADIUS = "apple.awt.windowCornerRadius";
 
     // we can't use WDialogPeer as blocker may be an instance of WPrintDialogPeer that
     // extends WWindowPeer, not WDialogPeer
@@ -109,6 +120,8 @@ public class WWindowPeer extends WPanelPeer implements WindowPeer,
      * WindowStateEvent is posted to the EventQueue.
      */
     private WindowListener windowListener;
+
+    private Insets sysInsets; // set from native updateInsets
 
     /**
      * Initialize JNI field IDs
@@ -204,6 +217,7 @@ public class WWindowPeer extends WPanelPeer implements WindowPeer,
     void initialize() {
         super.initialize();
 
+        sysInsets = (Insets)insets_.clone();
         updateInsets(insets_);
 
         if (!((Window) target).isFontSet()) {
@@ -241,6 +255,13 @@ public class WWindowPeer extends WPanelPeer implements WindowPeer,
             // true here explicitly
             this.isOpaque = true;
             setOpaque(((Window)target).isOpaque());
+        }
+        
+        if (target instanceof RootPaneContainer) {
+            JRootPane rootpane = ((RootPaneContainer)target).getRootPane();
+            if (rootpane != null) {
+                setRoundedCornersImpl(rootpane.getClientProperty(WINDOW_CORNER_RADIUS));
+            }
         }
     }
 
@@ -316,6 +337,11 @@ public class WWindowPeer extends WPanelPeer implements WindowPeer,
     // Synchronize the insets members (here & in helper) with actual window
     // state.
     native void updateInsets(Insets i);
+
+    @Override
+    public Insets getSysInsets() {
+        return (Insets)sysInsets.clone();
+    }
 
     static native int getSysMinWidth();
     static native int getSysMinHeight();
@@ -563,7 +589,13 @@ public class WWindowPeer extends WPanelPeer implements WindowPeer,
     }
 
     public void updateGC() {
-        int scrn = getScreenImOn();
+        int scrn = 0;
+        try {
+            scrn = getScreenImOn();
+        } catch (IllegalComponentStateException exception) {
+            return;
+        }
+
         if (screenLog.isLoggable(PlatformLogger.Level.FINER)) {
             log.finer("Screen number: " + scrn);
         }
@@ -606,6 +638,14 @@ public class WWindowPeer extends WPanelPeer implements WindowPeer,
 
         AWTAccessor.getComponentAccessor().
             setGraphicsConfiguration((Component)target, winGraphicsConfig);
+
+        // Windows may have already sent us WM_PAINT,
+        // which we have processed before updating the GC,
+        // so force full repaint just to be sure we don't leave damaged content.
+        if (oldDev != newDev) {
+            Rectangle b = getBounds();
+            handlePaint(0, 0, b.width, b.height);
+        }
     }
 
     /**
@@ -799,6 +839,46 @@ public class WWindowPeer extends WPanelPeer implements WindowPeer,
         }
     }
 
+    @JBRApi.Provides("RoundedCornersManager")
+    private static void setRoundedCorners(Window window, Object params) {
+        Object peer = AWTAccessor.getComponentAccessor().getPeer(window);
+        if (peer instanceof WWindowPeer) {
+            ((WWindowPeer)peer).setRoundedCornersImpl(params);
+        } else if (window instanceof RootPaneContainer) {
+            JRootPane rootpane = ((RootPaneContainer)window).getRootPane();
+            if (rootpane != null) {
+                rootpane.putClientProperty(WINDOW_CORNER_RADIUS, params);
+            }
+        }
+    }
+
+    private void setRoundedCornersImpl(Object params) {
+        if (params instanceof String) {
+            setRoundedCorners(getRoundedType(params), false, 0);
+        } else if (params instanceof Object[]) {
+            Object[] values = (Object[]) params;
+            if (values.length == 2 && values[0] instanceof String && values[1] instanceof Color) {
+                Color color = (Color) values[1];
+                setRoundedCorners(getRoundedType(values[0]), true, color.getRGB());
+            }
+        }
+    }
+
+    private static int getRoundedType(Object params) {
+        if ("none".equals(params)) {
+            return  1;
+        }
+        if ("full".equals(params)) {
+            return 2;
+        }
+        if ("small".equals(params)) {
+            return 3;
+        }
+        return 0; // default
+    }
+
+    private native void setRoundedCorners(int type, boolean isBorderColor, int borderColor);
+
     native void updateWindowImpl(int[] data, int width, int height);
 
     @Override
@@ -893,5 +973,84 @@ public class WWindowPeer extends WPanelPeer implements WindowPeer,
                 }
             }
         }
+    }
+
+    @Override
+    public Graphics getGraphics() {
+        Graphics g = super.getGraphics();
+        if (!(g instanceof SunGraphics2D)) return g;
+        SunGraphics2D sg = (SunGraphics2D)g;
+
+        // [tav] For the scaling graphics we need to compensate the toplevel insets rounding error
+        // to place [0, 0] of the client area in its correct device pixel.
+        if (sg.transformState == SunGraphics2D.TRANSFORM_TRANSLATESCALE) {
+            Point2D err = getInsetsRoundingError(sg);
+            double errX = err.getX();
+            double errY = err.getY();
+            if (errX != 0 || errY != 0) {
+                // save the current tx
+                AffineTransform tx = sg.transform;
+
+                // translate the constrain
+                Region constrainClip = sg.constrainClip;
+                Shape usrClip = sg.usrClip;
+                if (constrainClip != null) {
+                    // SunGraphics2D.constrain(..) rounds down x/y, so to compensate we need to round up
+                    int _errX = (int) Math.ceil(errX);
+                    int _errY = (int) Math.ceil(errY);
+                    if ((_errX | _errY) != 0) {
+                        // drop everything to default
+                        sg.constrainClip = null;
+                        sg.usrClip = null;
+                        sg.clipState = SunGraphics2D.CLIP_DEVICE;
+                        sg.transform = new AffineTransform();
+                        sg.setDevClip(sg.getSurfaceData().getBounds());
+
+                        Region r = constrainClip.getTranslatedRegion(_errX, _errY);
+                        sg.constrain(r.getLoX(), r.getLoY(), r.getWidth(), r.getHeight());
+                    }
+                }
+
+                // translate usrClip
+                if (usrClip != null) {
+                    if (usrClip instanceof Rectangle2D) {
+                        Rectangle2D u = (Rectangle2D) usrClip;
+                        u.setRect(u.getX() + errX, u.getY() + errY, u.getWidth(), u.getHeight());
+                    } else {
+                        usrClip = AffineTransform.getTranslateInstance(errX, errY).createTransformedShape(usrClip);
+                    }
+                    sg.transform = new AffineTransform();
+                    sg.setClip(usrClip); // constrain clip is already valid
+                }
+
+                // finally translate the tx (in the device space, so via concatenate)
+                AffineTransform newTx = AffineTransform.getTranslateInstance(errX - sg.constrainX, errY - sg.constrainY);
+                newTx.concatenate(tx);
+                sg.setTransform(newTx);
+            }
+        }
+        return sg;
+    }
+
+    /**
+     * For the scaling graphics and a decorated toplevel as the destination,
+     * calculates the rounding error of the toplevel insets.
+     *
+     * @return the left/top insets rounding error, in device space
+     */
+    private Point2D getInsetsRoundingError(SunGraphics2D g) {
+        Point2D.Double err = new Point2D.Double(0, 0);
+        if (g.transformState >= SunGraphics2D.TRANSFORM_TRANSLATESCALE && !isTargetUndecorated()) {
+            Insets sysInsets = getSysInsets();
+            if (sysInsets != null) {
+                Insets insets = ((Window)target).getInsets();
+                // insets.left/top is a scaled down rounded value
+                // insets.left/top * tx.scale is a scaled up value (which contributes to graphics translate)
+                // sysInsets.left/top is the precise system value
+                err.x = sysInsets.left - insets.left * g.transform.getScaleX();
+                err.y = sysInsets.top - insets.top * g.transform.getScaleY();
+            }
+        }
+        return err;
     }
 }

@@ -53,6 +53,7 @@ import java.awt.image.Raster;
 
 import static sun.java2d.pipe.BufferedOpCodes.DISPOSE_SURFACE;
 import static sun.java2d.pipe.BufferedOpCodes.FLUSH_SURFACE;
+import static sun.java2d.pipe.BufferedOpCodes.FLUSH_BUFFER;
 import static sun.java2d.pipe.hw.ContextCapabilities.CAPS_MULTITEXTURE;
 import static sun.java2d.pipe.hw.ContextCapabilities.CAPS_PS30;
 
@@ -150,7 +151,7 @@ public abstract class MTLSurfaceData extends SurfaceData
     private native void initOps(MTLGraphicsConfig gc, long pConfigInfo, long pPeerData, long layerPtr,
                                 int xoff, int yoff, boolean isOpaque);
 
-    private MTLSurfaceData(MTLLayer layer, MTLGraphicsConfig gc,
+    protected MTLSurfaceData(MTLLayer layer, MTLGraphicsConfig gc,
                            ColorModel cm, int type, int width, int height)
     {
         super(getCustomSurfaceType(type), cm);
@@ -220,7 +221,7 @@ public abstract class MTLSurfaceData extends SurfaceData
 
     protected native boolean initRTexture(long pData, boolean isOpaque, int width, int height);
 
-    protected native boolean initFlipBackbuffer(long pData);
+    protected native boolean initFlipBackbuffer(long pData, boolean isOpaque, int width, int height);
 
     @Override
     public SurfaceDataProxy makeProxyFor(SurfaceData srcData) {
@@ -246,7 +247,7 @@ public abstract class MTLSurfaceData extends SurfaceData
                 break;
 
             case FLIP_BACKBUFFER:
-                success = initFlipBackbuffer(getNativeOps());
+                success = initFlipBackbuffer(getNativeOps(), isOpaque, width, height);
                 break;
 
             default:
@@ -270,6 +271,7 @@ public abstract class MTLSurfaceData extends SurfaceData
             switch (type) {
                 case TEXTURE:
                 case RT_TEXTURE:
+                case FLIP_BACKBUFFER:
                     // need to make sure the context is current before
                     // creating the texture
                     MTLContext.setScratchSurface(graphicsConfig);
@@ -554,7 +556,7 @@ public abstract class MTLSurfaceData extends SurfaceData
 
         private MTLLayerSurfaceData(MTLLayer layer, MTLGraphicsConfig gc,
                                    int width, int height) {
-            super(layer, gc, gc.getColorModel(), RT_TEXTURE, width, height);
+            super(layer, gc, gc.getColorModel(), FLIP_BACKBUFFER, width, height);
             this.layer = layer;
             initSurface(this.width, this.height);
         }
@@ -621,22 +623,55 @@ public abstract class MTLSurfaceData extends SurfaceData
      * the native Dispose() method from the Disposer thread when the
      * Java-level MTLSurfaceData object is about to go away.
      */
-     public static void dispose(long pData, MTLGraphicsConfig gc) {
+     public static void dispose(long pData) {
         MTLRenderQueue rq = MTLRenderQueue.getInstance();
         rq.lock();
         try {
-            // make sure we have a current context before
-            // disposing the native resources (e.g. texture object)
-            MTLContext.setScratchSurface(gc);
-            RenderBuffer buf = rq.getBuffer();
-            rq.ensureCapacityAndAlignment(12, 4);
-            buf.putInt(DISPOSE_SURFACE);
-            buf.putLong(pData);
-
+            MTLContext.disposeSurface(pData);
             // this call is expected to complete synchronously, so flush now
             rq.flushNow();
         } finally {
             rq.unlock();
         }
     }
+
+    static void flushBuffer(long layer) {
+        MTLRenderQueue rq = MTLRenderQueue.getInstance();
+        rq.lock();
+        try {
+            RenderBuffer buf = rq.getBuffer();
+            rq.ensureCapacityAndAlignment(12, 4);
+            buf.putInt(FLUSH_BUFFER);
+            buf.putLong(layer);
+            rq.flushNow();
+        } finally {
+            rq.unlock();
+        }
+    }
+
+    /**
+     * Loads native image raster into surface.
+     *
+     * @param pRaster native pointer image raster with 8-bit RGBA color components packed into integer pixels.
+     * Note: The color data in this image is considered to be premultiplied with alpha.
+     * @param width width of image in pixels
+     * @param height height of image in pixels
+     * @param pRects native pointer to array of "dirty" rects, each rect is a sequence of four 32-bit integers: x, y, width, heigth
+     * Note: can be null (then whole image used)
+     * @param rectsCount count of "dirty" rects (if 0 then whole image used)
+     */
+    @Override
+    protected void loadNativeRaster(long pRaster, int width, int height, long pRects, int rectsCount) {
+        MTLRenderQueue rq = MTLRenderQueue.getInstance();
+        rq.lock();
+        try {
+            MTLContext.setScratchSurface(getMTLGraphicsConfig());
+            rq.flushAndInvokeNow(() -> loadNativeRasterWithRects(getNativeOps(), pRaster, width, height, pRects, rectsCount));
+        } finally {
+            rq.unlock();
+        }
+        markDirty();
+    }
+
+    private static native boolean loadNativeRasterWithRects(long sdops, long pRaster, int width, int height, long pRects, int rectsCount);
 }

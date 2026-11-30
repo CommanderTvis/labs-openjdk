@@ -39,6 +39,7 @@
 
 #include <cmath> // ceil()
 #include <awt.h>
+#include <wtsapi32.h>
 #include "awt_Canvas.h"
 #include "awt_Win32GraphicsDevice.h"
 #include "awt_Window.h"
@@ -882,8 +883,8 @@ int AwtWin32GraphicsDevice::GetGrayness(int deviceIndex)
 }
 
 HDC AwtWin32GraphicsDevice::GetDCFromScreen(int screen) {
-    J2dTraceLn1(J2D_TRACE_INFO,
-                "AwtWin32GraphicsDevice::GetDCFromScreen screen=%d", screen);
+    J2dTraceLn(J2D_TRACE_INFO,
+               "AwtWin32GraphicsDevice::GetDCFromScreen screen=%d", screen);
     Devices::InstanceAccess devices;
     AwtWin32GraphicsDevice *dev = devices->GetDevice(screen);
     return MakeDCFromMonitor(dev->GetMonitor());
@@ -893,9 +894,9 @@ HDC AwtWin32GraphicsDevice::GetDCFromScreen(int screen) {
  * If equal, return TRUE
  */
 BOOL AwtWin32GraphicsDevice::AreSameMonitors(HMONITOR mon1, HMONITOR mon2) {
-    J2dTraceLn2(J2D_TRACE_INFO,
-                "AwtWin32GraphicsDevice::AreSameMonitors mhnd1=%x mhnd2=%x",
-                mon1, mon2);
+    J2dTraceLn(J2D_TRACE_INFO,
+               "AwtWin32GraphicsDevice::AreSameMonitors mhnd1=%x mhnd2=%x",
+               mon1, mon2);
     DASSERT(mon1 != NULL);
     DASSERT(mon2 != NULL);
 
@@ -924,8 +925,8 @@ BOOL AwtWin32GraphicsDevice::AreSameMonitors(HMONITOR mon1, HMONITOR mon2) {
 }
 
 int AwtWin32GraphicsDevice::GetScreenFromHMONITOR(HMONITOR mon) {
-    J2dTraceLn1(J2D_TRACE_INFO,
-                "AwtWin32GraphicsDevice::GetScreenFromHMONITOR mhnd=%x", mon);
+    J2dTraceLn(J2D_TRACE_INFO,
+               "AwtWin32GraphicsDevice::GetScreenFromHMONITOR mhnd=%x", mon);
 
     DASSERT(mon != NULL);
     JNIEnv *env = (JNIEnv*) JNU_GetEnv(jvm, JNI_VERSION_1_2);
@@ -937,14 +938,14 @@ int AwtWin32GraphicsDevice::GetScreenFromHMONITOR(HMONITOR mon) {
     for (int i = 0; i < devices->GetNumDevices(); i++) {
         HMONITOR mhnd = devices->GetDevice(i)->GetMonitor();
         if (AreSameMonitors(mon, mhnd)) {
-            J2dTraceLn1(J2D_TRACE_VERBOSE, "  Found device: %d", i);
+            J2dTraceLn(J2D_TRACE_VERBOSE, "  Found device: %d", i);
             return i;
         }
     }
 
-    J2dTraceLn1(J2D_TRACE_WARNING,
-                "AwtWin32GraphicsDevice::GetScreenFromHMONITOR(): "\
-                "couldn't find screen for HMONITOR %x, returning default", mon);
+    J2dTraceLn(J2D_TRACE_WARNING,
+               "AwtWin32GraphicsDevice::GetScreenFromHMONITOR(): "\
+               "couldn't find screen for HMONITOR %x, returning default", mon);
     return AwtWin32GraphicsDevice::GetDefaultDeviceIndex();
 }
 
@@ -953,6 +954,14 @@ int AwtWin32GraphicsDevice::GetScreenFromHMONITOR(HMONITOR mon) {
  * End of static deviceIndex-based methods
  */
 
+BOOL AwtWin32GraphicsDevice::IsUiScaleEnabled()
+{
+    return JNU_CallStaticMethodByName(AwtToolkit::GetEnv(),
+                                      NULL,
+                                      "sun/java2d/SunGraphicsEnvironment",
+                                      "isUIScaleEnabled",
+                                      "()Z").z;
+}
 
     const DWORD REQUIRED_FLAGS = (   //Flags which must be set in
      PFD_SUPPORT_GDI |               //in the PixelFormatDescriptor.
@@ -1023,7 +1032,7 @@ Java_sun_awt_Win32GraphicsDevice_initIDs(JNIEnv *env, jclass cls)
  */
 
 JNIEXPORT jint JNICALL Java_sun_awt_Win32GraphicsDevice_getMaxConfigsImpl
-    (JNIEnv* jniEnv, jobject theThis, jint screen) {
+    (JNIEnv* jniEnv, jclass clazz, jint screen) {
         TRY;
     HDC hDC = AwtWin32GraphicsDevice::GetDCFromScreen(screen);
 
@@ -1050,7 +1059,7 @@ JNIEXPORT jint JNICALL Java_sun_awt_Win32GraphicsDevice_getMaxConfigsImpl
  */
 
 JNIEXPORT jboolean JNICALL Java_sun_awt_Win32GraphicsDevice_isPixFmtSupported
-    (JNIEnv* env, jobject theThis, jint pixFmtID, jint screen) {
+    (JNIEnv* env, jclass clazz, jint pixFmtID, jint screen) {
         TRY;
     jboolean suppColor = JNI_TRUE;
     HDC hDC = AwtWin32GraphicsDevice::GetDCFromScreen(screen);
@@ -1092,7 +1101,7 @@ JNIEXPORT jboolean JNICALL Java_sun_awt_Win32GraphicsDevice_isPixFmtSupported
  */
 
 JNIEXPORT jint JNICALL Java_sun_awt_Win32GraphicsDevice_getDefaultPixIDImpl
-    (JNIEnv* env, jobject theThis, jint screen) {
+    (JNIEnv* env, jclass clazz, jint screen) {
         TRY;
     int pixFmtID = 0;
     HDC hDC = AwtWin32GraphicsDevice::GetDCFromScreen(screen);
@@ -1124,7 +1133,7 @@ JNIEXPORT jint JNICALL Java_sun_awt_Win32GraphicsDevice_getDefaultPixIDImpl
     }
 
     if (JNI_FALSE == Java_sun_awt_Win32GraphicsDevice_isPixFmtSupported(
-     env, theThis, pixFmtID, screen)) {
+     env, clazz, pixFmtID, screen)) {
         /* Can't find a suitable pixel format ID.  Fall back on 0. */
         pixFmtID = 0;
     }
@@ -1133,6 +1142,43 @@ JNIEXPORT jint JNICALL Java_sun_awt_Win32GraphicsDevice_getDefaultPixIDImpl
     hDC = NULL;
     return (jint)pixFmtID;
         CATCH_BAD_ALLOC_RET(0);
+}
+
+typedef BOOL (WINAPI *pfn_WTSQuerySessionInformationW)(HANDLE, DWORD, WTS_INFO_CLASS, LPWSTR*, DWORD*);
+typedef BOOL (WINAPI *pfn_WTSFreeMemory)(PVOID);
+
+/*
+ * Class:     sun_awt_Win32GraphicsDevice
+ * Method:    isRemoteConnection
+ * Signature: ()I
+ */
+JNIEXPORT jint JNICALL Java_sun_awt_Win32GraphicsDevice_isRemoteConnection
+    (JNIEnv *, jclass) {
+
+    TRY;
+
+    HMODULE libWtsapi32 = JDK_LoadSystemLibrary("Wtsapi32.dll");
+    CHECK_NULL_RETURN(libWtsapi32, JNI_ERR);
+    pfn_WTSQuerySessionInformationW fn_WTSQuerySessionInformationW = (pfn_WTSQuerySessionInformationW)
+            GetProcAddress(libWtsapi32, "WTSQuerySessionInformationW");
+    CHECK_NULL_RETURN(fn_WTSQuerySessionInformationW, JNI_ERR);
+    pfn_WTSFreeMemory fn_WTSFreeMemory = (pfn_WTSFreeMemory)
+            GetProcAddress(libWtsapi32, "WTSFreeMemory");
+    CHECK_NULL_RETURN(fn_WTSFreeMemory, JNI_ERR);
+
+    LPWSTR buffer = nullptr;
+    DWORD bufferLen = 0;
+    int res = fn_WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSClientProtocolType,
+                                             &buffer, &bufferLen);
+    if (res > 0 && bufferLen > 0) {
+        USHORT protocol = (USHORT) *buffer;
+        bool isRemoteConnection = (protocol == WTS_PROTOCOL_TYPE_RDP) || (protocol == WTS_PROTOCOL_TYPE_ICA);
+        fn_WTSFreeMemory(buffer);
+        return isRemoteConnection;
+    }
+    return JNI_ERR;
+
+    CATCH_BAD_ALLOC_RET(JNI_ERR);
 }
 
 /*
@@ -1158,9 +1204,9 @@ Java_sun_awt_Win32GraphicsDevice_enterFullScreenExclusive(
     if (!::SetWindowPos(hWnd, HWND_TOPMOST, 0, 0, 0, 0,
                         SWP_NOMOVE|SWP_NOOWNERZORDER|SWP_NOSIZE))
     {
-        J2dTraceLn1(J2D_TRACE_ERROR,
-                    "Error %d setting topmost attribute to fs window",
-                    ::GetLastError());
+        J2dTraceLn(J2D_TRACE_ERROR,
+                   "Error %d setting topmost attribute to fs window",
+                   ::GetLastError());
     }
 
     CATCH_BAD_ALLOC;
@@ -1193,9 +1239,9 @@ Java_sun_awt_Win32GraphicsDevice_exitFullScreenExclusive(
     if (!::SetWindowPos(hWnd, HWND_NOTOPMOST, 0, 0, 0, 0,
                         SWP_NOMOVE|SWP_NOOWNERZORDER|SWP_NOSIZE))
     {
-        J2dTraceLn1(J2D_TRACE_ERROR,
-                    "Error %d unsetting topmost attribute to fs window",
-                    ::GetLastError());
+        J2dTraceLn(J2D_TRACE_ERROR,
+                   "Error %d unsetting topmost attribute to fs window",
+                   ::GetLastError());
     }
 
     // We should restore alwaysOnTop state as it's anyway dropped here
@@ -1421,7 +1467,7 @@ JNIEXPORT void JNICALL Java_sun_awt_Win32GraphicsDevice_enumDisplayModes
 
 JNIEXPORT jobject JNICALL
     Java_sun_awt_Win32GraphicsDevice_makeColorModel
-    (JNIEnv *env, jobject thisPtr, jint screen, jboolean dynamic)
+    (JNIEnv *env, jclass clazz, jint screen, jboolean dynamic)
 {
     Devices::InstanceAccess devices;
     return devices->GetDevice(screen)->GetColorModel(env, dynamic);
@@ -1434,12 +1480,12 @@ JNIEXPORT jobject JNICALL
  */
 JNIEXPORT void JNICALL
     Java_sun_awt_Win32GraphicsDevice_initDevice
-    (JNIEnv *env, jobject thisPtr, jint screen)
+    (JNIEnv *env, jobject graphicsDevice, jint screen)
 {
     Devices::InstanceAccess devices;
     AwtWin32GraphicsDevice *device = devices.Device(screen, FALSE);
     if (device != NULL) {
-        device->SetJavaDevice(env, thisPtr);
+        device->SetJavaDevice(env, graphicsDevice);
     }
 }
 
@@ -1450,7 +1496,7 @@ JNIEXPORT void JNICALL
  */
 JNIEXPORT void JNICALL
     Java_sun_awt_Win32GraphicsDevice_setNativeScale
-    (JNIEnv *env, jobject thisPtr, jint screen, jfloat scaleX, jfloat scaleY)
+    (JNIEnv *env, jclass clazz, jint screen, jfloat scaleX, jfloat scaleY)
 {
     Devices::InstanceAccess devices;
     AwtWin32GraphicsDevice *device = devices.Device(screen, FALSE);
@@ -1467,7 +1513,7 @@ JNIEXPORT void JNICALL
  */
 JNIEXPORT jfloat JNICALL
     Java_sun_awt_Win32GraphicsDevice_getNativeScaleX
-    (JNIEnv *env, jobject thisPtr, jint screen)
+    (JNIEnv *env, jclass clazz, jint screen)
 {
     Devices::InstanceAccess devices;
     AwtWin32GraphicsDevice *device = devices.Device(screen, FALSE);
@@ -1481,7 +1527,7 @@ JNIEXPORT jfloat JNICALL
  */
 JNIEXPORT jfloat JNICALL
     Java_sun_awt_Win32GraphicsDevice_getNativeScaleY
-    (JNIEnv *env, jobject thisPtr, jint screen)
+    (JNIEnv *env, jclass clazz, jint screen)
 {
     Devices::InstanceAccess devices;
     AwtWin32GraphicsDevice *device = devices.Device(screen, FALSE);
@@ -1495,11 +1541,56 @@ JNIEXPORT jfloat JNICALL
 */
 JNIEXPORT void JNICALL
 Java_sun_awt_Win32GraphicsDevice_initNativeScale
-(JNIEnv *env, jobject thisPtr, jint screen)
+(JNIEnv *env, jclass clazz, jint screen)
 {
     Devices::InstanceAccess devices;
     AwtWin32GraphicsDevice *device = devices.Device(screen, FALSE);
     if (device != NULL) {
         device->InitDesktopScales();
     }
+}
+
+/*
+ * Class:     sun_awt_Win32GraphicsDevice
+ * Method:    getBounds
+ * Signature: (I)Ljava/awt/Rectangle
+ */
+JNIEXPORT jobject JNICALL
+    Java_sun_awt_Win32GraphicsDevice_getBounds(JNIEnv *env, jclass clazz, jint screen)
+{
+    jmethodID mid;
+    jobject bounds = NULL;
+
+    clazz = env->FindClass("java/awt/Rectangle");
+    CHECK_NULL_RETURN(clazz, NULL);
+    mid = env->GetMethodID(clazz, "<init>", "(IIII)V");
+    if (mid != 0) {
+        RECT rRW = {0, 0, 0, 0};
+        Devices::InstanceAccess devices;
+        AwtWin32GraphicsDevice *device = devices->GetDevice(screen);
+
+        if (TRUE == MonitorBounds(AwtWin32GraphicsDevice::GetMonitor(screen), &rRW)) {
+            int w = (device == NULL) ? rRW.right - rRW.left
+                                     : device->ScaleDownX(rRW.right - rRW.left);
+            int h = (device == NULL) ? rRW.bottom - rRW.top
+                                     : device->ScaleDownY(rRW.bottom - rRW.top);
+
+            bounds = env->NewObject(clazz, mid, rRW.left, rRW.top, w, h);
+        }
+        else {
+            // 4910760 - don't return a null bounds, return the bounds of the
+            // primary screen
+            int w = ::GetSystemMetrics(SM_CXSCREEN);
+            int h = ::GetSystemMetrics(SM_CYSCREEN);
+
+            bounds = env->NewObject(clazz, mid,
+                                    0, 0,
+                                    device == NULL ? w : device->ScaleDownX(w),
+                                    device == NULL ? h : device->ScaleDownY(h));
+        }
+        if (safe_ExceptionOccurred(env)) {
+           return 0;
+        }
+    }
+    return bounds;
 }

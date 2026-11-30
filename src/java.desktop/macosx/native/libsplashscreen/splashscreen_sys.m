@@ -53,11 +53,15 @@ NSString* findScaledImageName(NSString *fileName,
 
 static NSScreen* SplashNSScreen()
 {
-    return [[NSScreen screens] objectAtIndex: 0];
+    return [[NSScreen screens] firstObject];
 }
 
 static void SplashCenter(Splash * splash)
 {
+    NSScreen *primaryScreen = SplashNSScreen();
+
+    if (primaryScreen == nil) return;
+
     NSRect screenFrame = [SplashNSScreen() frame];
 
     splash->x = (screenFrame.size.width - splash->width) / 2;
@@ -288,7 +292,7 @@ SplashRedrawWindow(Splash * splash) {
     [ThreadUtilities performOnMainThreadWaiting:YES block:^(){
         // drop the reference to the old view and image
         [splash->window setContentView: nil];
-        SplashUpdateScreenData(splash);
+        SplashUpdateScreenData(splash, false);
 
         // NSDeviceRGBColorSpace vs. NSCalibratedRGBColorSpace ?
         NSBitmapImageRep * rep = [[NSBitmapImageRep alloc]

@@ -31,6 +31,7 @@ import static sun.font.FontUtilities.isDefaultIgnorable;
 import static sun.font.FontUtilities.isIgnorableWhitespace;
 
 public class CCharToGlyphMapper extends CharToGlyphMapper {
+    private static final int UNMAPPED_CHAR = Integer.MIN_VALUE;
     private static native int countGlyphs(final long nativeFontPtr);
 
     private Cache cache = new Cache();
@@ -80,7 +81,8 @@ public class CCharToGlyphMapper extends CharToGlyphMapper {
 
             if (code < FontUtilities.MIN_LAYOUT_CHARCODE) {
                 continue;
-            } else if (FontUtilities.isComplexCharCode(code)) {
+            } else if (FontUtilities.isComplexCharCode(code) ||
+                    CharToGlyphMapper.isVariationSelector(code)) {
                 return true;
             } else if (code >= 0x10000) {
                 i += 1; // Empty glyph slot after surrogate
@@ -91,20 +93,40 @@ public class CCharToGlyphMapper extends CharToGlyphMapper {
         return false;
     }
 
+    public synchronized int charToVariationGlyphRaw(int unicode, int variationSelector) {
+        return charToVariationGlyph(unicode, variationSelector);
+    }
+
+    public synchronized int charToVariationGlyph(int unicode, int variationSelector) {
+        if (variationSelector == 0) {
+            return charToGlyph(unicode);
+        }
+        final char[] unicodeArray = new char[4];
+        final int[] glyphArray = new int[4];
+
+        int size = Character.toChars(unicode, unicodeArray, 0);
+        size += Character.toChars(variationSelector, unicodeArray, size);
+
+        nativeCharsToGlyphs(fFont.getNativeFontPtr(), size, unicodeArray, glyphArray);
+
+        return glyphArray[0];
+    }
+
+    @Override
     public synchronized int charToGlyph(char unicode) {
         return charToGlyph(unicode, false);
     }
 
     private int charToGlyph(char unicode, boolean raw) {
         int glyph = cache.get(unicode, raw);
-        if (glyph != 0) return glyph;
+        if (glyph != 0) return glyph == UNMAPPED_CHAR ? 0 : glyph;
 
         final char[] unicodeArray = new char[] { unicode };
         final int[] glyphArray = new int[1];
         nativeCharsToGlyphs(fFont.getNativeFontPtr(), 1, unicodeArray, glyphArray);
         glyph = glyphArray[0];
 
-        cache.put(unicode, glyph);
+        cache.put(unicode, glyph == 0 ? UNMAPPED_CHAR : glyph);
 
         return glyph;
     }
@@ -263,7 +285,7 @@ public class CCharToGlyphMapper extends CharToGlyphMapper {
 
                 final int value = get(code, raw);
                 if (value != 0 && value != -1) {
-                    values[i] = value;
+                    values[i] = value == UNMAPPED_CHAR ? 0 : value;
                     if (code >= 0x10000) {
                         values[i+1] = INVISIBLE_GLYPH_ID;
                         i++;
@@ -308,9 +330,10 @@ public class CCharToGlyphMapper extends CharToGlyphMapper {
                             low - LO_SURROGATE_START + 0x10000;
                     }
                 }
-               values[i] = glyphCodes[m];
-               put(code, values[i]);
-               if (code >= 0x10000) {
+                values[i] = glyphCodes[m];
+                int glyphCode = values[i];
+                put(code, glyphCode == 0 ? UNMAPPED_CHAR : glyphCode);
+                if (code >= 0x10000) {
                    m++;
                    values[i + 1] = INVISIBLE_GLYPH_ID;
                 }

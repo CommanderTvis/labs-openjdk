@@ -31,15 +31,6 @@ package sun.font;
  * and the JDK scaler others. That needs to be dealt with somewhere, but
  * here we can just always get the same glyph code without
  * needing a strike.
- *
- * The C implementation would cache the results of anything up
- * to the maximum surrogate pair code point.
- * This implementation will not cache as much, since the storage
- * requirements are not justifiable. Even so it still can use up
- * to 216*256*4 bytes of storage per composite font. If an app
- * calls canDisplay on this range for all 20 composite fonts that's
- * over 1Mb of cached data. May need to employ WeakReferences if
- * this appears to cause problems.
  */
 
 import static sun.font.FontUtilities.isDefaultIgnorable;
@@ -47,10 +38,7 @@ import static sun.font.FontUtilities.isIgnorableWhitespace;
 
 public class CompositeGlyphMapper extends CharToGlyphMapper {
 
-    public static final int SLOTMASK =  0xff000000;
-    public static final int GLYPHMASK = 0x00ffffff;
-
-    public static final int NBLOCKS = 216;
+    public static final int NBLOCKS = 512; // covering BMP and SMP
     public static final int BLOCKSZ = 256;
     public static final int MAXUNICODE = NBLOCKS*BLOCKSZ;
 
@@ -69,10 +57,6 @@ public class CompositeGlyphMapper extends CharToGlyphMapper {
                       compFont.maxIndices != null;
     }
 
-    public int compositeGlyphCode(int slot, int glyphCode) {
-        return (slot << 24 | (glyphCode & GLYPHMASK));
-    }
-
     private void initMapper() {
         if (missingGlyph == CharToGlyphMapper.UNINITIALIZED_GLYPH) {
             if (glyphMaps == null) {
@@ -81,13 +65,13 @@ public class CompositeGlyphMapper extends CharToGlyphMapper {
             slotMappers = new CharToGlyphMapper[font.numSlots];
             /* This requires that slot 0 is never empty. */
             missingGlyph = font.getSlotFont(0).getMissingGlyphCode();
-            missingGlyph = compositeGlyphCode(0, missingGlyph);
+            missingGlyph = font.compositeGlyphCode(0, missingGlyph);
         }
     }
 
-    private int getCachedGlyphCode(int unicode) {
+    int getCachedGlyphCode(int unicode) {
         if (unicode >= MAXUNICODE) {
-            return UNINITIALIZED_GLYPH; // don't cache surrogates
+            return UNINITIALIZED_GLYPH;
         }
         int[] gmap;
         if ((gmap = glyphMaps[unicode >> 8]) == null) {
@@ -96,9 +80,9 @@ public class CompositeGlyphMapper extends CharToGlyphMapper {
         return gmap[unicode & 0xff];
     }
 
-    private void setCachedGlyphCode(int unicode, int glyphCode) {
+    void setCachedGlyphCode(int unicode, int glyphCode) {
         if (unicode >= MAXUNICODE) {
-            return; // don't cache surrogates
+            return;
         }
         int index0 = unicode >> 8;
         if (glyphMaps[index0] == null) {
@@ -119,26 +103,40 @@ public class CompositeGlyphMapper extends CharToGlyphMapper {
         return mapper;
     }
 
-    private int getGlyph(int unicode, boolean raw) {
+    int getGlyph(int unicode, int variationSelector, boolean raw) {
         if (isIgnorableWhitespace(unicode) || (isDefaultIgnorable(unicode) && !raw)) {
             return INVISIBLE_GLYPH_ID;
         }
-        int glyphCode = getCachedGlyphCode(unicode);
-        if (glyphCode != UNINITIALIZED_GLYPH) {
+        int glyphCode;
+        if (variationSelector == 0 && (glyphCode = getCachedGlyphCode(unicode)) != UNINITIALIZED_GLYPH) {
             return glyphCode;
         }
         for (int slot = 0; slot < font.numSlots; slot++) {
             if (!hasExcludes || !font.isExcludedChar(slot, unicode)) {
                 CharToGlyphMapper mapper = getSlotMapper(slot);
-                glyphCode = mapper.charToGlyphRaw(unicode);
+                glyphCode = mapper.charToVariationGlyphRaw(unicode, variationSelector);
                 if (glyphCode != mapper.getMissingGlyphCode()) {
-                    glyphCode = compositeGlyphCode(slot, glyphCode);
-                    setCachedGlyphCode(unicode, glyphCode);
+                    glyphCode = font.compositeGlyphCode(slot, glyphCode);
+                    if (variationSelector == 0) setCachedGlyphCode(unicode, glyphCode);
                     return glyphCode;
                 }
             }
         }
+        if (variationSelector != 0) {
+            // Fallback to base glyph if variation was not found.
+            return getGlyph(unicode, 0, raw);
+        }
         return missingGlyph;
+    }
+
+    @Override
+    public int charToVariationGlyphRaw(int unicode, int variationSelector) {
+        return getGlyph(unicode, variationSelector, true);
+    }
+
+    @Override
+    public int charToVariationGlyph(int unicode, int variationSelector) {
+        return getGlyph(unicode, variationSelector, false);
     }
 
     public int getNumGlyphs() {
@@ -164,12 +162,12 @@ public class CompositeGlyphMapper extends CharToGlyphMapper {
     }
 
     public int charToGlyphRaw(int unicode) {
-        int glyphCode = getGlyph(unicode, true);
+        int glyphCode = getGlyph(unicode, 0, true);
         return glyphCode;
     }
 
     public int charToGlyph(int unicode) {
-        int glyphCode = getGlyph(unicode, false);
+        int glyphCode = getGlyph(unicode, 0, false);
         return glyphCode;
     }
 
@@ -178,89 +176,15 @@ public class CompositeGlyphMapper extends CharToGlyphMapper {
             CharToGlyphMapper mapper = getSlotMapper(prefSlot);
             int glyphCode = mapper.charToGlyph(unicode);
             if (glyphCode != mapper.getMissingGlyphCode()) {
-                return compositeGlyphCode(prefSlot, glyphCode);
+                return font.compositeGlyphCode(prefSlot, glyphCode);
             }
         }
         return charToGlyph(unicode);
     }
 
     public int charToGlyph(char unicode) {
-        int glyphCode = getGlyph(unicode, false);
+        int glyphCode = getGlyph(unicode, 0, false);
         return glyphCode;
-    }
-
-    /* This variant checks if shaping is needed and immediately
-     * returns true if it does. A caller of this method should be expecting
-     * to check the return type because it needs to know how to handle
-     * the character data for display.
-     */
-    public boolean charsToGlyphsNS(int count, char[] unicodes, int[] glyphs) {
-
-        for (int i=0; i<count; i++) {
-            int code = unicodes[i]; // char is unsigned.
-
-            if (code >= HI_SURROGATE_START &&
-                code <= HI_SURROGATE_END && i < count - 1) {
-                char low = unicodes[i + 1];
-
-                if (low >= LO_SURROGATE_START &&
-                    low <= LO_SURROGATE_END) {
-                    code = (code - HI_SURROGATE_START) *
-                        0x400 + low - LO_SURROGATE_START + 0x10000;
-                    glyphs[i + 1] = INVISIBLE_GLYPH_ID;
-                }
-            }
-
-            glyphs[i] = getGlyph(code, false);
-
-            if (code < FontUtilities.MIN_LAYOUT_CHARCODE) {
-                continue;
-            }
-            else if (FontUtilities.isComplexCharCode(code) ||
-                     CharToGlyphMapper.isVariationSelector(code)) {
-                return true;
-            }
-            else if (code >= 0x10000) {
-                i += 1; // Empty glyph slot after surrogate
-                continue;
-            }
-        }
-
-        return false;
-    }
-
-    /* The conversion is not very efficient - looping as it does, converting
-     * one char at a time. However the cache should fill very rapidly.
-     */
-    public void charsToGlyphs(int count, char[] unicodes, int[] glyphs) {
-        for (int i=0; i<count; i++) {
-            int code = unicodes[i]; // char is unsigned.
-
-            if (code >= HI_SURROGATE_START &&
-                code <= HI_SURROGATE_END && i < count - 1) {
-                char low = unicodes[i + 1];
-
-                if (low >= LO_SURROGATE_START &&
-                    low <= LO_SURROGATE_END) {
-                    code = (code - HI_SURROGATE_START) *
-                        0x400 + low - LO_SURROGATE_START + 0x10000;
-
-                    glyphs[i] = getGlyph(code, false);
-                    i += 1; // Empty glyph slot after surrogate
-                    glyphs[i] = INVISIBLE_GLYPH_ID;
-                    continue;
-                }
-            }
-
-            glyphs[i] = getGlyph(code, false);
-        }
-    }
-
-    public void charsToGlyphs(int count, int[] unicodes, int[] glyphs) {
-        for (int i=0; i<count; i++) {
-            int code = unicodes[i];
-            glyphs[i] = getGlyph(code, false);
-        }
     }
 
 }

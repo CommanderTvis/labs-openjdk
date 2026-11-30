@@ -38,10 +38,14 @@ import java.nio.IntBuffer;
 import java.nio.ShortBuffer;
 import java.nio.channels.ClosedChannelException;
 import java.nio.channels.FileChannel;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 import sun.java2d.Disposer;
 import sun.java2d.DisposerRecord;
@@ -93,6 +97,7 @@ public class TrueTypeFont extends FileFont {
     public static final int v1ttTag = 0x00010000; // 'v1tt' - Version 1 TT font
     public static final int trueTag = 0x74727565; // 'true' - Version 2 TT font
     public static final int ottoTag = 0x4f54544f; // 'otto' - OpenType font
+    public static final int COLRTag = 0x434f4c52; // 'COLR'
 
     /* -- ID's used in the 'name' table */
     public static final int MAC_PLATFORM_ID = 1;
@@ -103,9 +108,13 @@ public class TrueTypeFont extends FileFont {
     /* MS locale id for US English is the "default" */
     public static final short ENGLISH_LOCALE_ID = 0x0409; // 1033 decimal
     public static final int FAMILY_NAME_ID = 1;
+    public static final int SUBFAMILY_NAME_ID = 2;
     // public static final int STYLE_WEIGHT_ID = 2; // currently unused.
     public static final int FULL_NAME_ID = 4;
+    public static final int VERSION_NAME_ID = 5;
     public static final int POSTSCRIPT_NAME_ID = 6;
+    public static final int TYPOGRAPHIC_FAMILY_NAME_ID = 16;
+    public static final int TYPOGRAPHIC_SUBFAMILY_NAME_ID = 17;
 
     private static final short US_LCID = 0x0409;  // US English - default
 
@@ -175,6 +184,12 @@ public class TrueTypeFont extends FileFont {
     private Locale nameLocale;
     private String localeFamilyName;
     private String localeFullName;
+    private String typographicFamilyName;
+    private String typographicSubfamilyName;
+    private String version;
+    private String postScriptName;
+
+    private Byte supportedCharset;
 
     /*
      * Used on Windows to validate the font selected by GDI for (sub-pixel
@@ -858,6 +873,10 @@ public class TrueTypeFont extends FileFont {
         return null;
     }
 
+    boolean hasCOLRTable() {
+        return getDirectoryEntry(COLRTag) != null;
+    }
+
     /* Used to determine if this size has embedded bitmaps, which
      * for CJK fonts should be used in preference to LCD glyphs.
      */
@@ -1030,8 +1049,12 @@ public class TrueTypeFont extends FileFont {
         metrics[offset+3] = ulSize * pointSize;
     }
 
-    private String makeString(byte[] bytes, int len,
+    private String makeString(ByteBuffer buffer, int bufferPtr, int len,
                              short platformID, short encoding) {
+
+        buffer.position(bufferPtr);
+        byte[] bytes = new byte[len];
+        buffer.get(bytes, 0, len);
 
         if (platformID == MAC_PLATFORM_ID) {
             encoding = -1; // hack so we can re-use the code below.
@@ -1080,9 +1103,24 @@ public class TrueTypeFont extends FileFont {
         }
     }
 
+    public static String parseVersion(String str) {
+        // get first part sequence of digits and dots
+        Matcher matcher = Pattern.compile("\\d(\\p{XDigit}|\\.)*").matcher(str);
+        if (!matcher.find()) {
+            return "0";
+        }
+        // removing leading zeros and hex parts from version e.g. 00010.002.0ab12.300.040 -> 10.2.300.40
+        String res = Arrays.stream(matcher.group().split("\\.")).filter(s -> s.matches("\\d+")).
+                map(s -> (s.replaceFirst("^0*", ""))).map(s -> s.isEmpty() ? "0" : s).collect(Collectors.joining("."));
+        return !res.isEmpty() ? res : "0";
+    }
+
+    public String getVersion() {
+        return version;
+    }
+
     protected void initNames() {
 
-        byte[] name = new byte[256];
         ByteBuffer buffer = getTableBuffer(nameTag);
 
         if (buffer != null) {
@@ -1100,6 +1138,8 @@ public class TrueTypeFont extends FileFont {
             short nameLocaleID = getLCIDFromLocale(nameLocale);
             languageCompatibleLCIDs =
                 getLanguageCompatibleLCIDsFromLocale(nameLocale);
+
+            String subfamilyName = null;
 
             for (int i=0; i<numRecords; i++) {
                 short platformID = sbuffer.get();
@@ -1131,9 +1171,7 @@ public class TrueTypeFont extends FileFont {
                         (localeFamilyName == null &&
                          (compatible = isLanguageCompatible(langID))))
                     {
-                        buffer.position(namePtr);
-                        buffer.get(name, 0, nameLen);
-                        tmpName = makeString(name, nameLen, platformID, encodingID);
+                        tmpName = makeString(buffer, namePtr, nameLen, platformID, encodingID);
                         if (familyName == null || langID == ENGLISH_LOCALE_ID){
                             familyName = tmpName;
                         }
@@ -1164,9 +1202,7 @@ public class TrueTypeFont extends FileFont {
                         (localeFullName == null &&
                          (compatible = isLanguageCompatible(langID))))
                     {
-                        buffer.position(namePtr);
-                        buffer.get(name, 0, nameLen);
-                        tmpName = makeString(name, nameLen, platformID, encodingID);
+                        tmpName = makeString(buffer, namePtr, nameLen, platformID, encodingID);
 
                         if (fullName == null || langID == ENGLISH_LOCALE_ID) {
                             fullName = tmpName;
@@ -1178,6 +1214,36 @@ public class TrueTypeFont extends FileFont {
                         }
                     }
                     break;
+
+               case SUBFAMILY_NAME_ID:
+                    if (subfamilyName == null || langID == ENGLISH_LOCALE_ID) {
+                        subfamilyName = makeString(buffer, namePtr, nameLen, platformID, encodingID);
+                    }
+                    break;
+
+                case VERSION_NAME_ID:
+                    if (version == null || langID == ENGLISH_LOCALE_ID) {
+                        version = parseVersion(makeString(buffer, namePtr, nameLen, platformID, encodingID));
+                    }
+                    break;
+
+                case POSTSCRIPT_NAME_ID:
+                    if (postScriptName == null || langID == ENGLISH_LOCALE_ID) {
+                        postScriptName = makeString(buffer, namePtr, nameLen, platformID, encodingID);
+                    }
+                    break;
+
+                case TYPOGRAPHIC_FAMILY_NAME_ID:
+                    if (typographicFamilyName == null || langID == ENGLISH_LOCALE_ID) {
+                        typographicFamilyName = makeString(buffer, namePtr, nameLen, platformID, encodingID);
+                    }
+                    break;
+
+                case TYPOGRAPHIC_SUBFAMILY_NAME_ID:
+                    if (typographicSubfamilyName == null || langID == ENGLISH_LOCALE_ID) {
+                        typographicSubfamilyName = makeString(buffer, namePtr, nameLen, platformID, encodingID);
+                    }
+                    break;
                 }
             }
             if (localeFamilyName == null) {
@@ -1185,6 +1251,15 @@ public class TrueTypeFont extends FileFont {
             }
             if (localeFullName == null) {
                 localeFullName = fullName;
+            }
+            if (typographicSubfamilyName == null) {
+                typographicSubfamilyName = subfamilyName;
+            }
+            if (version == null) {
+                version = "0";
+            }
+            if (postScriptName == null) {
+                postScriptName = fullName;
             }
         }
     }
@@ -1225,9 +1300,7 @@ public class TrueTypeFont extends FileFont {
                 if (nameID == findNameID &&
                     ((foundName == null && langID == ENGLISH_LOCALE_ID)
                      || langID == findLocaleID)) {
-                    buffer.position(namePtr);
-                    buffer.get(name, 0, nameLen);
-                    foundName = makeString(name, nameLen, platformID, encodingID);
+                    foundName = makeString(buffer, namePtr, nameLen, platformID, encodingID);
                     if (langID == findLocaleID) {
                         return foundName;
                     }
@@ -1258,12 +1331,7 @@ public class TrueTypeFont extends FileFont {
      */
     @Override
     public String getPostscriptName() {
-        String name = lookupName(ENGLISH_LOCALE_ID, POSTSCRIPT_NAME_ID);
-        if (name == null) {
-            return fullName;
-        } else {
-            return name;
-        }
+        return postScriptName;
     }
 
     @Override
@@ -1281,6 +1349,16 @@ public class TrueTypeFont extends FileFont {
                 return name;
             }
         }
+    }
+
+    @Override
+    public String getTypographicFamilyName() {
+        return typographicFamilyName == null ? super.getTypographicFamilyName() : typographicFamilyName;
+    }
+
+    @Override
+    public String getTypographicSubfamilyName() {
+        return typographicSubfamilyName == null ? super.getTypographicSubfamilyName() : typographicSubfamilyName;
     }
 
     // Return a Microsoft LCID from the given Locale.
@@ -1561,9 +1639,7 @@ public class TrueTypeFont extends FileFont {
                 int   namePtr    = (((int) sbuffer.get()) & 0xffff) + stringPtr;
 
                 if (nameID == requestedID) {
-                    buffer.position(namePtr);
-                    buffer.get(name, 0, nameLen);
-                    names.add(makeString(name, nameLen, platformID, encodingID));
+                    names.add(makeString(buffer, namePtr, nameLen, platformID, encodingID));
                 }
             }
         }
@@ -1677,6 +1753,32 @@ public class TrueTypeFont extends FileFont {
     public boolean hasSupplementaryChars() {
         return ((TrueTypeGlyphMapper)getMapper()).hasSupplementaryChars();
     }
+
+    @Override
+    synchronized byte getSupportedCharset() {
+        if (supportedCharset != null) return supportedCharset;
+        Map<String, Byte> supportedCharsets = new HashMap<>();
+        getSupportedCharsetsForFamily(familyName, supportedCharsets);
+        HashSet<String> allNames = new HashSet<>();
+        try {
+            initAllNames(FULL_NAME_ID, allNames);
+        } catch (Exception e) {
+            /* In case of malformed font */
+        }
+        Byte charset = super.getSupportedCharset();
+        for (Map.Entry<String, Byte> e : supportedCharsets.entrySet()) {
+            if (allNames.contains(e.getKey())) {
+                charset = e.getValue();
+                break;
+            }
+        }
+        if (FontUtilities.isLogging()) {
+            FontUtilities.logInfo(fullName + " supported charset: " + (charset.intValue() & 0xFF));
+        }
+        return (supportedCharset = charset);
+    }
+
+    private static native void getSupportedCharsetsForFamily(String familyName, Map<String, Byte> supportedCharsets);
 
     @Override
     public String toString() {

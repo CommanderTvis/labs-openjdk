@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2007, 2011, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2007, 2025, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -36,6 +36,121 @@ extern jobject CreateDisplayMode(JNIEnv* env, jint width, jint height,
 extern void addDisplayMode(JNIEnv* env, jobject arrayList, jint width,
                            jint height, jint bitDepth, jint refreshRate);
 
+struct FullScreenData {
+    jint gdiScreen;
+    jlong window;
+    jboolean res;
+};
+
+void D3DGraphicsDevice_enterFullScreenExclusiveNative(void *param)
+{
+    HRESULT res;
+    D3DPipelineManager *pMgr;
+    D3DContext *pCtx;
+    HWND hWnd;
+    AwtWindow *w;
+    D3DPRESENT_PARAMETERS newParams, *pCurParams;
+    D3DDISPLAYMODE dm;
+    UINT adapter;
+    FullScreenData* fullScreenDataParam = (FullScreenData*)(param);
+
+    J2dTraceLn(J2D_TRACE_INFO, "D3DGD_enterFullScreenExclusiveNative");
+
+    if ((pMgr = D3DPipelineManager::GetInstance()) == NULL) {
+        fullScreenDataParam->res = JNI_FALSE;
+        return;
+    }
+    adapter = pMgr->GetAdapterOrdinalForScreen(fullScreenDataParam->gdiScreen);
+
+    if (FAILED(res = pMgr->GetD3DContext(adapter, &pCtx))) {
+        D3DRQ_MarkLostIfNeeded(res, D3DRQ_GetCurrentDestination());
+        fullScreenDataParam->res = JNI_FALSE;
+        return;
+    }
+
+    w = (AwtWindow *)AwtComponent::GetComponent((HWND)(fullScreenDataParam->window));
+    if (w == NULL || !::IsWindow(hWnd = w->GetTopLevelHWnd())) {
+        J2dTraceLn(J2D_TRACE_WARNING,
+                   "D3DGD_enterFullScreenExclusiveNative: disposed window");
+        fullScreenDataParam->res = JNI_FALSE;
+        return;
+    }
+
+    // REMIND: should we also move the non-topleve window from
+    // being on top here (it's moved to front in GraphicsDevice.setFSW())?
+
+    pCtx->Get3DObject()->GetAdapterDisplayMode(adapter, &dm);
+    pCurParams = pCtx->GetPresentationParams();
+
+    // let the manager know that we're entering the fs mode, it will
+    // set the proper current focus window for us, which ConfigureContext will
+    // use when creating the device
+    pMgr->SetFSFocusWindow(adapter, hWnd);
+
+    newParams = *pCurParams;
+    newParams.hDeviceWindow = hWnd;
+    newParams.Windowed = FALSE;
+    newParams.BackBufferCount = 1;
+    newParams.BackBufferFormat = dm.Format;
+    newParams.FullScreen_RefreshRateInHz = dm.RefreshRate;
+    newParams.BackBufferWidth = dm.Width;
+    newParams.BackBufferHeight = dm.Height;
+    newParams.PresentationInterval = D3DPRESENT_INTERVAL_DEFAULT;
+    newParams.SwapEffect = D3DSWAPEFFECT_DISCARD;
+
+    res = pCtx->ConfigureContext(&newParams);
+    D3DRQ_MarkLostIfNeeded(res, D3DRQ_GetCurrentDestination());
+    fullScreenDataParam->res =  (res == S_OK) ? JNI_TRUE : JNI_FALSE;
+}
+
+void D3DGraphicsDevice_exitFullScreenExclusiveNative(void *param)
+{
+    HRESULT res;
+    D3DPipelineManager *pMgr;
+    D3DContext *pCtx;
+    D3DPRESENT_PARAMETERS newParams, *pCurParams;
+    UINT adapter;
+    FullScreenData* fullScreenDataParam = (FullScreenData*)(param);
+
+    J2dTraceLn(J2D_TRACE_INFO, "D3DGD_exitFullScreenExclusiveNative");
+
+    if ((pMgr = D3DPipelineManager::GetInstance()) == NULL) {
+        fullScreenDataParam->res = JNI_FALSE;
+        return;
+    }
+    adapter = pMgr->GetAdapterOrdinalForScreen(fullScreenDataParam->gdiScreen);
+
+    if (FAILED(res = pMgr->GetD3DContext(adapter, &pCtx))) {
+        D3DRQ_MarkLostIfNeeded(res, D3DRQ_GetCurrentDestination());
+        fullScreenDataParam->res = JNI_FALSE;
+        return;
+    }
+
+    pCurParams = pCtx->GetPresentationParams();
+
+    newParams = *pCurParams;
+    // we're exiting fs, the device window can be 0
+    newParams.hDeviceWindow = 0;
+    newParams.Windowed = TRUE;
+    newParams.BackBufferFormat = D3DFMT_UNKNOWN;
+    newParams.BackBufferCount = 1;
+    newParams.FullScreen_RefreshRateInHz = 0;
+    newParams.BackBufferWidth = 0;
+    newParams.BackBufferHeight = 0;
+    newParams.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
+    newParams.SwapEffect = D3DSWAPEFFECT_COPY;
+
+    res = pCtx->ConfigureContext(&newParams);
+    D3DRQ_MarkLostIfNeeded(res, D3DRQ_GetCurrentDestination());
+
+    // exited fs, update current focus window
+    // note that we call this after this adapter exited fs mode so that
+    // the rest of the adapters can be reset
+    pMgr->SetFSFocusWindow(adapter, 0);
+
+    fullScreenDataParam->res =  (res == S_OK) ? JNI_TRUE : JNI_FALSE;
+}
+
 extern "C" {
 /*
  * Class:     sun_java2d_d3d_D3DGraphicsDevice
@@ -49,7 +164,7 @@ JNIEXPORT jboolean JNICALL Java_sun_java2d_d3d_D3DGraphicsDevice_initD3D
 
     jboolean result = D3DInitializer::GetInstance().EnsureInited()
                       ? JNI_TRUE : JNI_FALSE;
-    J2dTraceLn1(J2D_TRACE_INFO, "D3DGD_initD3D: result=%x", result);
+    J2dTraceLn(J2D_TRACE_INFO, "D3DGD_initD3D: result=%x", result);
     return result;
 }
 
@@ -94,7 +209,7 @@ JNIEXPORT jstring JNICALL Java_sun_java2d_d3d_D3DGraphicsDevice_getDeviceIdNativ
     // in the buffer so we have to make sure it is null terminated
     pAdapterId[len-1] = (WCHAR)0;
 
-    J2dTraceLn1(J2D_TRACE_VERBOSE, "  id=%S", pAdapterId);
+    J2dTraceLn(J2D_TRACE_VERBOSE, "  id=%S", pAdapterId);
 
     jstring ret = JNU_NewStringPlatform(env, pAdapterId);
 
@@ -123,7 +238,7 @@ Java_sun_java2d_d3d_D3DGraphicsDevice_getDeviceCapsNative
     adapter = pMgr->GetAdapterOrdinalForScreen(gdiScreen);
 
     if (FAILED(pMgr->GetD3DContext(adapter, &pCtx))) {
-        J2dRlsTraceLn1(J2D_TRACE_ERROR,
+        J2dRlsTraceLn(J2D_TRACE_ERROR,
                       "D3DGD_getDeviceCapsNative: device %d disabled", adapter);
         return CAPS_EMPTY;
     }
@@ -137,59 +252,10 @@ Java_sun_java2d_d3d_D3DGraphicsDevice_getDeviceCapsNative
  */
 JNIEXPORT jboolean JNICALL
 Java_sun_java2d_d3d_D3DGraphicsDevice_enterFullScreenExclusiveNative
-  (JNIEnv *env, jclass gdc, jint gdiScreen, jlong window)
-{
-    HRESULT res;
-    D3DPipelineManager *pMgr;
-    D3DContext *pCtx;
-    HWND hWnd;
-    AwtWindow *w;
-    D3DPRESENT_PARAMETERS newParams, *pCurParams;
-    D3DDISPLAYMODE dm;
-    UINT adapter;
-
-    J2dTraceLn(J2D_TRACE_INFO, "D3DGD_enterFullScreenExclusiveNative");
-
-    RETURN_STATUS_IF_NULL(pMgr = D3DPipelineManager::GetInstance(), JNI_FALSE);
-    adapter = pMgr->GetAdapterOrdinalForScreen(gdiScreen);
-
-    if (FAILED(res = pMgr->GetD3DContext(adapter, &pCtx))) {
-        D3DRQ_MarkLostIfNeeded(res, D3DRQ_GetCurrentDestination());
-        return JNI_FALSE;
-    }
-
-    w = (AwtWindow *)AwtComponent::GetComponent((HWND)window);
-    if (w == NULL || !::IsWindow(hWnd = w->GetTopLevelHWnd())) {
-        J2dTraceLn(J2D_TRACE_WARNING,
-                   "D3DGD_enterFullScreenExclusiveNative: disposed window");
-        return JNI_FALSE;
-    }
-
-    // REMIND: should we also move the non-topleve window from
-    // being on top here (it's moved to front in GraphicsDevice.setFSW())?
-
-    pCtx->Get3DObject()->GetAdapterDisplayMode(adapter, &dm);
-    pCurParams = pCtx->GetPresentationParams();
-
-    // let the manager know that we're entering the fs mode, it will
-    // set the proper current focus window for us, which ConfigureContext will
-    // use when creating the device
-    pMgr->SetFSFocusWindow(adapter, hWnd);
-
-    newParams = *pCurParams;
-    newParams.hDeviceWindow = hWnd;
-    newParams.Windowed = FALSE;
-    newParams.BackBufferCount = 1;
-    newParams.BackBufferFormat = dm.Format;
-    newParams.FullScreen_RefreshRateInHz = dm.RefreshRate;
-    newParams.BackBufferWidth = dm.Width;
-    newParams.BackBufferHeight = dm.Height;
-    newParams.PresentationInterval = D3DPRESENT_INTERVAL_DEFAULT;
-    newParams.SwapEffect = D3DSWAPEFFECT_DISCARD;
-
-    res = pCtx->ConfigureContext(&newParams);
-    D3DRQ_MarkLostIfNeeded(res, D3DRQ_GetCurrentDestination());
-    return SUCCEEDED(res);
+        (JNIEnv *env, jclass gdc, jint gdiScreen, jlong window) {
+    FullScreenData data = {gdiScreen, window, 0};
+    AwtToolkit::GetInstance().InvokeFunction(D3DGraphicsDevice_enterFullScreenExclusiveNative, (void*)&data);
+    return data.res;
 }
 
 /*
@@ -199,48 +265,12 @@ Java_sun_java2d_d3d_D3DGraphicsDevice_enterFullScreenExclusiveNative
  */
 JNIEXPORT jboolean JNICALL
 Java_sun_java2d_d3d_D3DGraphicsDevice_exitFullScreenExclusiveNative
-  (JNIEnv *env, jclass gdc, jint gdiScreen)
-{
-    HRESULT res;
-    D3DPipelineManager *pMgr;
-    D3DContext *pCtx;
-    D3DPRESENT_PARAMETERS newParams, *pCurParams;
-    UINT adapter;
-
-    J2dTraceLn(J2D_TRACE_INFO, "D3DGD_exitFullScreenExclusiveNative");
-
-    RETURN_STATUS_IF_NULL(pMgr = D3DPipelineManager::GetInstance(), JNI_FALSE);
-    adapter = pMgr->GetAdapterOrdinalForScreen(gdiScreen);
-
-    if (FAILED(res = pMgr->GetD3DContext(adapter, &pCtx))) {
-        D3DRQ_MarkLostIfNeeded(res, D3DRQ_GetCurrentDestination());
-        return JNI_FALSE;
-    }
-
-    pCurParams = pCtx->GetPresentationParams();
-
-    newParams = *pCurParams;
-    // we're exiting fs, the device window can be 0
-    newParams.hDeviceWindow = 0;
-    newParams.Windowed = TRUE;
-    newParams.BackBufferFormat = D3DFMT_UNKNOWN;
-    newParams.BackBufferCount = 1;
-    newParams.FullScreen_RefreshRateInHz = 0;
-    newParams.BackBufferWidth = 0;
-    newParams.BackBufferHeight = 0;
-    newParams.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
-    newParams.SwapEffect = D3DSWAPEFFECT_COPY;
-
-    res = pCtx->ConfigureContext(&newParams);
-    D3DRQ_MarkLostIfNeeded(res, D3DRQ_GetCurrentDestination());
-
-    // exited fs, update current focus window
-    // note that we call this after this adapter exited fs mode so that
-    // the rest of the adapters can be reset
-    pMgr->SetFSFocusWindow(adapter, 0);
-
-    return SUCCEEDED(res);
+        (JNIEnv *env, jclass gdc, jint gdiScreen) {
+    FullScreenData data = {gdiScreen, NULL, 0};
+    AwtToolkit::GetInstance().InvokeFunction(D3DGraphicsDevice_exitFullScreenExclusiveNative, (void*)&data);
+    return data.res;
 }
+
 
 /*
  * Class:     sun_java2d_d3d_D3DGraphicsDevice
@@ -318,19 +348,21 @@ Java_sun_java2d_d3d_D3DGraphicsDevice_configDisplayModeNative
             return;
         }
     } else {
-        J2dRlsTraceLn1(J2D_TRACE_ERROR,
-                       "D3DGD_configDisplayModeNative: unsupported depth: %d",
-                       bitDepth);
+        J2dRlsTraceLn(J2D_TRACE_ERROR,
+                      "D3DGD_configDisplayModeNative: unsupported depth: %d",
+                      bitDepth);
         return;
     }
 
-    J2dTraceLn4(J2D_TRACE_VERBOSE, "  changing to dm: %dx%dx%d@%d",
-                newParams.BackBufferWidth, newParams.BackBufferHeight,
-                bitDepth, refreshRate);
-    J2dTraceLn1(J2D_TRACE_VERBOSE, "  selected backbuffer format: %d",
-                newParams.BackBufferFormat);
+    J2dTraceLn(J2D_TRACE_VERBOSE, "  changing to dm: %dx%dx%d@%d",
+               newParams.BackBufferWidth, newParams.BackBufferHeight,
+               bitDepth, refreshRate);
+    J2dTraceLn(J2D_TRACE_VERBOSE, "  selected backbuffer format: %d",
+               newParams.BackBufferFormat);
 
-    res = pCtx->ConfigureContext(&newParams);
+    ConfigureContextData data = {pCtx, &newParams, S_OK};
+    AwtToolkit::GetInstance().InvokeFunction(D3DContext_ConfigureContext, &data);
+    res = data.res;
     if (SUCCEEDED(res)) {
         // the full screen window doesn't receive WM_SIZE event when
         // the display mode changes (it does get resized though) so we need to
@@ -370,9 +402,9 @@ Java_sun_java2d_d3d_D3DGraphicsDevice_getCurrentDisplayModeNative
             case D3DFMT_R5G6B5:
             case D3DFMT_X1R5G5B5: bitDepth = 16; break;
         }
-        J2dTraceLn4(J2D_TRACE_VERBOSE,
-                    "  current dm: %dx%dx%d@%d",
-                    mode.Width, mode.Height, bitDepth, mode.RefreshRate);
+        J2dTraceLn(J2D_TRACE_VERBOSE,
+                   "  current dm: %dx%dx%d@%d",
+                   mode.Width, mode.Height, bitDepth, mode.RefreshRate);
         ret = CreateDisplayMode(env, mode.Width, mode.Height, bitDepth,
                                 mode.RefreshRate);
     }
@@ -418,8 +450,8 @@ Java_sun_java2d_d3d_D3DGraphicsDevice_enumDisplayModesNative
                     case D3DFMT_R5G6B5:
                     case D3DFMT_X1R5G5B5: bitDepth = 16; break;
                 }
-                J2dTraceLn4(J2D_TRACE_VERBOSE, "  found dm: %dx%dx%d@%d",
-                            mode.Width, mode.Height, bitDepth,mode.RefreshRate);
+                J2dTraceLn(J2D_TRACE_VERBOSE, "  found dm: %dx%dx%d@%d",
+                           mode.Width, mode.Height, bitDepth,mode.RefreshRate);
                 addDisplayMode(env, arrayList, mode.Width, mode.Height,
                                bitDepth, mode.RefreshRate);
             }
@@ -457,7 +489,7 @@ Java_sun_java2d_d3d_D3DGraphicsDevice_getAvailableAcceleratedMemoryNative
     RETURN_STATUS_IF_NULL(pd3dDevice = pCtx->Get3DDevice(), 0L);
 
     UINT mem = pd3dDevice->GetAvailableTextureMem();
-    J2dTraceLn1(J2D_TRACE_VERBOSE, "  available memory=%d", mem);
+    J2dTraceLn(J2D_TRACE_VERBOSE, "  available memory=%d", mem);
     return mem;
 }
 

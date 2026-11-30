@@ -71,6 +71,7 @@ import java.lang.annotation.Native;
 import java.text.AttributedCharacterIterator;
 import java.util.Map;
 
+import com.jetbrains.desktop.image.TextureWrapperImage;
 import sun.awt.ConstrainableGraphics;
 import sun.awt.SunHints;
 import sun.awt.image.MultiResolutionToolkitImage;
@@ -370,8 +371,9 @@ public final class SunGraphics2D
         // changes parameters according to the current scale and translate.
         final double scaleX = transform.getScaleX();
         final double scaleY = transform.getScaleY();
-        x = constrainX = (int) transform.getTranslateX();
-        y = constrainY = (int) transform.getTranslateY();
+        // [tav] rounding down affects aligning by insets in WWindowPeer.getGraphics
+        x = constrainX = (int)Math.floor(transform.getTranslateX());
+        y = constrainY = (int)Math.floor(transform.getTranslateY());
         w = Region.dimAdd(x, Region.clipScale(w, scaleX));
         h = Region.dimAdd(y, Region.clipScale(h, scaleY));
 
@@ -771,11 +773,6 @@ public final class SunGraphics2D
                         aahint == SunHints.INTVAL_TEXT_ANTIALIAS_LCD_HRGB;
                 }
             }
-        }
-        if (FontUtilities.isMacOSX14 &&
-            (aahint == SunHints.INTVAL_TEXT_ANTIALIAS_OFF))
-        {
-             aahint =  SunHints.INTVAL_TEXT_ANTIALIAS_ON;
         }
         info.aaHint = aahint;
         info.fontStrike = info.font2D.getStrike(font, devAt, textAt,
@@ -3104,7 +3101,7 @@ public final class SunGraphics2D
                                    Color bgcolor, ImageObserver observer,
                                    AffineTransform xform) {
         try {
-            if (img instanceof VolatileImage) {
+            if (img instanceof VolatileImage || img instanceof TextureWrapperImage) {
                 final SurfaceData sd = SurfaceManager.getManager(img)
                         .getPrimarySurfaceData();
                 final double scaleX = sd.getDefaultScaleX();

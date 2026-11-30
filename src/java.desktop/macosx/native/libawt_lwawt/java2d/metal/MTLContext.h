@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019, 2021, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2019, 2025, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -39,12 +39,23 @@
 #include "MTLClip.h"
 #include "EncoderManager.h"
 #include "MTLSamplerManager.h"
+#import "MTLGlyphCache.h"
 
 @class MTLStencilManager;
+@class MTLLayer;
 
 // Constant from
 // https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf
 #define MTL_GPU_FAMILY_MAC_TXT_SIZE 16384
+
+typedef enum {
+    MTLDCM_SYSTEM_UNDEFINED,
+    MTLDCM_SYSTEM_SLEEP,
+    MTLDCM_SYSTEM_WAKEUP,
+    MTLDCM_DISPLAY_SLEEP,
+    MTLDCM_DISPLAY_WAKEUP,
+    MTLDCM_DISPLAY_RECONFIGURE
+} MTLContextStoreNotification;
 
 /**
  * The MTLCommandBufferWrapper class contains command buffer and
@@ -67,14 +78,28 @@
 @property (readonly) MTLTransform * transform;
 @property (readonly) MTLClip * clip;
 
+/**
+ * There are two separate glyph caches: for AA and for LCD.
+ * Once one of them is initialized as either GRAY or LCD, it
+ * stays in that mode for the duration of the MTLContext (it is not safe
+ * to use this one glyph cache for all screens in a multi-monitor
+ * environment)
+ */
+@property (readonly) MTLGlyphCache *glyphCacheLCD;
+@property (readonly) MTLGlyphCache *glyphCacheAA;
+
 @property jint          textureFunction;
 @property jboolean      vertexCacheEnabled;
 @property jboolean      aaEnabled;
+@property jboolean      useMaskColor;
 
 @property (readonly, strong)   id<MTLDevice>   device;
+@property (readonly) NSString*                 shadersLib;
 @property (strong) id<MTLCommandQueue>         commandQueue;
 @property (strong) id<MTLCommandQueue>         blitCommandQueue;
 @property (strong) id<MTLBuffer>               vertexBuffer;
+
+@property (readonly) NSMutableDictionary<NSNumber*, NSValue*>* displayLinkStates;
 
 @property (readonly) EncoderManager * encoderManager;
 @property (readonly) MTLSamplerManager * samplerManager;
@@ -93,8 +118,15 @@
  */
 + (MTLContext*) setSurfacesEnv:(JNIEnv*)env src:(jlong)pSrc dst:(jlong)pDst;
 
-- (id)initWithDevice:(id<MTLDevice>)d shadersLib:(NSString*)shadersLib;
++ (NSMutableDictionary*) contextStore;
++ (void) processContextStoreNotification:(MTLContextStoreNotification)notification;
+
++ (MTLContext*) createContextWithDeviceIfAbsent:(jint)displayID shadersLib:(NSString*)mtlShadersLib;
+- (id)initWithDevice:(id<MTLDevice>)device shadersLib:(NSString*)mtlShadersLib;
 - (void)dealloc;
+
+- (void)handleDisplayLink:(BOOL)enabled displayID:(jint)displayID source:(const char*)src;
+- (void)createDisplayLinkIfAbsent: (NSNumber*)displayID;
 
 /**
  * Resets the current clip state (disables both scissor and depth tests).
@@ -229,6 +261,11 @@
 
 - (id<MTLCommandBuffer>)createCommandBuffer;
 - (id<MTLCommandBuffer>)createBlitCommandBuffer;
+- (void)commitCommandBuffer:(BOOL)waitUntilCompleted display:(BOOL)updateDisplay;
+- (void)startRedraw:(MTLLayer*)layer;
+- (void)stopRedraw:(MTLLayer*)layer;
+- (void)stopRedraw:(jint)displayID layer:(MTLLayer*)layer;
+- (void)haltRedraw;
 @end
 
 /**

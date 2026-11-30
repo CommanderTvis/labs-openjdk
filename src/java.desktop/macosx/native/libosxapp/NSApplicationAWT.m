@@ -67,6 +67,8 @@ AWT_ASSERT_APPKIT_THREAD;
     dummyEventTimestamp = 0.0;
     seenDummyEventLock = nil;
 
+    // Ensure JNIUtilities flags are early initialized (log):
+    JNIUTIL_init();
 
     // NSApplication will call _RegisterApplication with the application's bundle, but there may not be one.
     // So, we need to call it ourselves to ensure the app is set up properly.
@@ -156,6 +158,28 @@ AWT_ASSERT_APPKIT_THREAD;
     }
 
     [super finishLaunching];
+
+    // fix for JBR-3127 Modal dialogs invoked from modal or floating dialogs are opened in full screen
+    [defs setBool:NO forKey:@"NSWindowAllowsImplicitFullScreen"];
+
+    // temporary possibility to load deprecated NSJavaVirtualMachine (just for testing)
+    // todo: remove when completely tested on BigSur
+    // see https://youtrack.jetbrains.com/issue/JBR-3127#focus=Comments-27-4684465.0-0
+    NSString * loadNSJVMProp = [PropertiesUtilities
+            javaSystemPropertyForKey:@"apple.awt.application.instantiate.NSJavaVirtualMachine"
+                             withEnv:env];
+    if ([@"true" isCaseInsensitiveLike:loadNSJVMProp]) {
+        if (objc_lookUpClass("NSJavaVirtualMachine") != nil) {
+            NSLog(@"objc class NSJavaVirtualMachine is already registered");
+        } else {
+            Class nsjvm =  objc_allocateClassPair([NSObject class], "NSJavaVirtualMachine", 0);
+            objc_registerClassPair(nsjvm);
+            NSLog(@"registered class NSJavaVirtualMachine: %@", nsjvm);
+
+            id nsjvmInst = [[nsjvm alloc] init];
+            NSLog(@"instantiated dummy NSJavaVirtualMachine: %@", nsjvmInst);
+        }
+    }
 }
 
 
@@ -298,6 +322,9 @@ AWT_ASSERT_APPKIT_THREAD;
 
 + (void) runAWTLoopWithApp:(NSApplication*)app {
     NSAutoreleasePool *pool = [NSAutoreleasePool new];
+
+    // Define the special Critical RunLoop mode to ensure action executed ASAP:
+    [[NSRunLoop currentRunLoop] addPort:[NSPort port] forMode:[ThreadUtilities criticalRunLoopMode]];
 
     // Make sure that when we run in javaRunLoopMode we don't exit randomly
     [[NSRunLoop currentRunLoop] addPort:[NSPort port] forMode:[ThreadUtilities javaRunLoopMode]];
@@ -442,6 +469,50 @@ untilDate:(NSDate *)expiration inMode:(NSString *)mode dequeue:(BOOL)deqFlag {
     [seenDummyEventLock release];
 
     seenDummyEventLock = nil;
+}
+
+//Provide info from unhandled ObjectiveC exceptions
++ (void)logException:(NSException *)exception forProcess:(NSProcessInfo*)processInfo {
+    @autoreleasepool {
+        NSMutableString *info = [[[NSMutableString alloc] init] autorelease];
+        [info appendString:
+                [NSString stringWithFormat:
+                        @"Exception in NSApplicationAWT:\n %@\n",
+                        exception]];
+
+        NSArray<NSString *> *stack = [exception callStackSymbols];
+
+        for (NSUInteger i = 0; i < stack.count; i++) {
+            [info appendString:stack[i]];
+            [info appendString:@"\n"];
+        }
+
+        NSLog(@"%@", info);
+
+        int processID = [processInfo processIdentifier];
+        NSDictionary *env = [[NSProcessInfo processInfo] environment];
+        NSString *homePath = env[@"HOME"];
+        if (homePath != nil) {
+            NSString *fileName =
+                    [NSString stringWithFormat:@"%@/jbr_err_pid%d.log",
+                                               homePath, processID];
+
+            if (![[NSFileManager defaultManager] fileExistsAtPath:fileName]) {
+                [info writeToFile:fileName
+                       atomically:YES
+                         encoding:NSUTF8StringEncoding
+                            error:NULL];
+            }
+        }
+    }
+}
+
+- (void)_crashOnException:(NSException *)exception {
+    NSProcessInfo *processInfo = [NSProcessInfo processInfo];
+    [NSApplicationAWT logException:exception
+                        forProcess:processInfo];
+    // Use SIGILL to generate hs_err_ file as well
+    kill([processInfo processIdentifier], SIGILL);
 }
 
 @end

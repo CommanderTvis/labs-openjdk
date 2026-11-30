@@ -29,6 +29,7 @@
 #include "awt_Window.h"
 #include "awt_MenuBar.h" //add for multifont
 #include "awt_Toolkit.h"
+#include "jbr_CustomTitleBarControls.h"
 #include "Hashtable.h"
 
 #include "java_awt_Frame.h"
@@ -111,9 +112,12 @@ public:
     MsgRouting WmMouseMove(UINT flags, int x, int y);
     MsgRouting WmNcMouseDown(WPARAM hitTest, int x, int y, int button);
     MsgRouting WmNcMouseUp(WPARAM hitTest, int x, int y, int button);
+    MsgRouting WmNcMouseMove(WPARAM hitTest, int x, int y);
     MsgRouting WmGetIcon(WPARAM iconType, LRESULT& retVal);
     MsgRouting WmShowWindow(BOOL show, UINT status);
     MsgRouting WmWindowPosChanging(LPARAM windowPos);
+    MsgRouting WmNcCalcSize(BOOL fCalcValidRects, LPNCCALCSIZE_PARAMS lpncsp, LRESULT& retVal);
+    MsgRouting WmNcHitTest(int x, int y, LRESULT& retVal);
 
     virtual MsgRouting WmSysCommand(UINT uCmdType, int xPos, int yPos);
 
@@ -145,6 +149,7 @@ public:
     static void _SetIMMOption(void *param);
     static void _SynthesizeWmActivate(void *param);
     static void _NotifyModalBlocked(void *param);
+    static void _UpdateCustomTitleBar(void *param);
 
     virtual void Reshape(int x, int y, int width, int height);
 
@@ -156,9 +161,17 @@ public:
     INLINE HWND GetImeTargetComponent() { return m_imeTargetComponent; }
     INLINE void SetImeTargetComponent(HWND hwnd) { m_imeTargetComponent = hwnd; }
 
+    void RedrawNonClient();
+    BOOL HasCustomTitleBar();
+    static inline BOOL IsTitleBarHitTest(UINT_PTR hitTest) {
+        return hitTest == HTCAPTION || hitTest == HTMINBUTTON || hitTest == HTMAXBUTTON || hitTest == HTCLOSE;
+    }
+
 protected:
     /* The frame is undecorated. */
     BOOL m_isUndecorated;
+
+    CustomTitleBarControls* customTitleBarControls;
 
 private:
     LRESULT ProxyWindowProc(UINT message, WPARAM wParam, LPARAM lParam, MsgRouting &mr);
@@ -218,6 +231,18 @@ private:
     BOOL isInManualMoveOrSize;
     WPARAM grabbedHitTest;
     POINT savedMousePos;
+
+    float customTitleBarHeight;
+    LPARAM customTitleBarTouchDragPosition;
+
+    float GetCustomTitleBarHeight();
+    jint GetCustomTitleBarHitTest();
+    BOOL AreCustomTitleBarNativeActionsAllowed();
+    void SendMessageAtPoint(UINT msg, WPARAM w, int x, int y);
+    RECT GetSysInsets();
+    LRESULT HitTestNCA(int x, int y);
+
+    virtual UINT GetCurrentWmSizeType();
 
     /*
      * Hashtable<Thread, BlockedThreadStruct> - a table that contains all the

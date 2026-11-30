@@ -25,32 +25,13 @@
 
 package sun.awt.X11;
 
-import java.awt.AWTEvent;
-import java.awt.Component;
-import java.awt.Dialog;
-import java.awt.Dimension;
-import java.awt.EventQueue;
-import java.awt.Frame;
-import java.awt.Graphics;
-import java.awt.GraphicsConfiguration;
-import java.awt.GraphicsDevice;
-import java.awt.GraphicsEnvironment;
-import java.awt.Image;
-import java.awt.Insets;
-import java.awt.Point;
-import java.awt.Rectangle;
-import java.awt.Shape;
-import java.awt.SystemColor;
-import java.awt.Window;
+import java.awt.*;
 import java.awt.event.ComponentEvent;
 import java.awt.event.FocusEvent;
 import java.awt.event.WindowEvent;
 import java.awt.peer.ComponentPeer;
 import java.awt.peer.WindowPeer;
-import java.util.ArrayList;
-import java.util.HashSet;
-import java.util.Set;
-import java.util.Vector;
+import java.util.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import sun.awt.AWTAccessor;
@@ -63,6 +44,9 @@ import sun.awt.X11GraphicsEnvironment;
 import sun.java2d.pipe.Region;
 import sun.util.logging.PlatformLogger;
 
+import javax.swing.JPopupMenu;
+import javax.swing.JWindow;
+
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 class XWindowPeer extends XPanelPeer implements WindowPeer,
@@ -73,6 +57,15 @@ class XWindowPeer extends XPanelPeer implements WindowPeer,
     private static final PlatformLogger insLog = PlatformLogger.getLogger("sun.awt.X11.insets.XWindowPeer");
     private static final PlatformLogger grabLog = PlatformLogger.getLogger("sun.awt.X11.grab.XWindowPeer");
     private static final PlatformLogger iconLog = PlatformLogger.getLogger("sun.awt.X11.icon.XWindowPeer");
+
+    static final boolean ENABLE_REPARENTING_CHECK
+            = "true".equals(System.getProperty("reparenting.check"));
+    private static final boolean ENABLE_DESKTOP_CHECK
+            = "true".equals(System.getProperty("transients.desktop.check", "true"));
+    static final boolean FULL_MODAL_TRANSIENTS_CHAIN
+            = "true".equals(System.getProperty("full.modal.transients.chain"));
+    static final boolean RESIZE_WITH_SCALE
+            = "true".equals(System.getProperty("resize.with.scale", "false"));
 
     // should be synchronized on awtLock
     private static Set<XWindowPeer> windows = new HashSet<XWindowPeer>();
@@ -101,6 +94,11 @@ class XWindowPeer extends XPanelPeer implements WindowPeer,
     private XEventDispatcher rootPropertyEventDispatcher = null;
 
     private static final AtomicBoolean isStartupNotificationRemoved = new AtomicBoolean();
+
+    private Long desktopId; // guarded by AWT lock
+    private boolean desktopIdInvalid; // guarded by AWT lock
+
+    transient boolean syncSizeOnly; // Force syncBounds() to sync only size, not location.
 
     /*
      * Focus related flags
@@ -167,6 +165,7 @@ class XWindowPeer extends XPanelPeer implements WindowPeer,
         params.put(EVENT_MASK, eventMask);
 
         XA_NET_WM_STATE = XAtom.get("_NET_WM_STATE");
+        XA_NET_WM_DESKTOP = XAtom.get("_NET_WM_DESKTOP");
 
 
         params.put(OVERRIDE_REDIRECT, Boolean.valueOf(isOverrideRedirect()));
@@ -522,6 +521,10 @@ class XWindowPeer extends XPanelPeer implements WindowPeer,
         }
     }
 
+    Insets getRealUnscaledInsets() {
+        return new Insets(0, 0, 0, 0);
+    }
+
     @Override
     public Insets getInsets() {
         return new Insets(0, 0, 0, 0);
@@ -617,32 +620,29 @@ class XWindowPeer extends XPanelPeer implements WindowPeer,
 
     public void handleWindowFocusInSync(long serial) {
         WindowEvent we = new WindowEvent((Window)target, WindowEvent.WINDOW_GAINED_FOCUS);
-        XKeyboardFocusManagerPeer.getInstance().setCurrentFocusedWindow((Window) target);
-        sendEvent(we);
+        synchronized (focusRequestLock) {
+            XKeyboardFocusManagerPeer.getInstance().setCurrentFocusedWindow((Window) target);
+            sendEvent(we);
+        }
     }
     // NOTE: This method may be called by privileged threads.
     //       DO NOT INVOKE CLIENT CODE ON THIS THREAD!
     public void handleWindowFocusIn(long serial) {
-        WindowEvent we = new WindowEvent((Window)target, WindowEvent.WINDOW_GAINED_FOCUS);
-        /* wrap in Sequenced, then post*/
-        XKeyboardFocusManagerPeer.getInstance().setCurrentFocusedWindow((Window) target);
-        postEvent(wrapInSequenced((AWTEvent) we));
+        handleWindowFocusInSync(serial);
     }
 
     // NOTE: This method may be called by privileged threads.
     //       DO NOT INVOKE CLIENT CODE ON THIS THREAD!
     public void handleWindowFocusOut(Window oppositeWindow, long serial) {
-        WindowEvent we = new WindowEvent((Window)target, WindowEvent.WINDOW_LOST_FOCUS, oppositeWindow);
-        XKeyboardFocusManagerPeer.getInstance().setCurrentFocusedWindow(null);
-        XKeyboardFocusManagerPeer.getInstance().setCurrentFocusOwner(null);
-        /* wrap in Sequenced, then post*/
-        postEvent(wrapInSequenced((AWTEvent) we));
+        handleWindowFocusOutSync(oppositeWindow, serial);
     }
     public void handleWindowFocusOutSync(Window oppositeWindow, long serial) {
         WindowEvent we = new WindowEvent((Window)target, WindowEvent.WINDOW_LOST_FOCUS, oppositeWindow);
-        XKeyboardFocusManagerPeer.getInstance().setCurrentFocusedWindow(null);
-        XKeyboardFocusManagerPeer.getInstance().setCurrentFocusOwner(null);
-        sendEvent(we);
+        synchronized (focusRequestLock) {
+            XKeyboardFocusManagerPeer.getInstance().setCurrentFocusedWindow(null);
+            XKeyboardFocusManagerPeer.getInstance().setCurrentFocusOwner(null);
+            sendEvent(we);
+        }
     }
 
 /* --- DisplayChangedListener Stuff --- */
@@ -650,59 +650,79 @@ class XWindowPeer extends XPanelPeer implements WindowPeer,
     /* Xinerama
      * called to check if we've been moved onto a different screen
      * Based on checkNewXineramaScreen() in awt_GraphicsEnv.c
+     * newBounds are specified in device space.
+     * Returns the corrected dimension of this window.
      */
-    public void checkIfOnNewScreen(Rectangle newBounds) {
-        if (!XToolkit.localEnv.runningXinerama()) {
-            return;
-        }
-
+    public Dimension checkIfOnNewScreen(Rectangle newBounds) {
         if (log.isLoggable(PlatformLogger.Level.FINEST)) {
             log.finest("XWindowPeer: Check if we've been moved to a new screen since we're running in Xinerama mode");
         }
 
-        int area = newBounds.width * newBounds.height;
-        int intAmt, vertAmt, horizAmt;
-        int largestAmt = 0;
+        int largestIntersection = 0;
         int curScreenNum = ((X11GraphicsDevice)getGraphicsConfiguration().getDevice()).getScreen();
-        int newScreenNum = 0;
+        int newScreenNum = curScreenNum;
         GraphicsDevice[] gds = XToolkit.localEnv.getScreenDevices();
-        GraphicsConfiguration newGC = null;
-        Rectangle screenBounds;
+        GraphicsConfiguration newGC = getGraphicsConfiguration();
 
-        XToolkit.awtUnlock();
-        try {
-            for (int i = 0; i < gds.length; i++) {
-                screenBounds = gds[i].getDefaultConfiguration().getBounds();
-                if (newBounds.intersects(screenBounds)) {
-                    horizAmt = Math.min(newBounds.x + newBounds.width,
-                                        screenBounds.x + screenBounds.width) -
-                               Math.max(newBounds.x, screenBounds.x);
-                    vertAmt = Math.min(newBounds.y + newBounds.height,
-                                       screenBounds.y + screenBounds.height)-
-                              Math.max(newBounds.y, screenBounds.y);
-                    intAmt = horizAmt * vertAmt;
-                    if (intAmt == area) {
-                        // Completely on this screen - done!
-                        newScreenNum = i;
-                        newGC = gds[i].getDefaultConfiguration();
-                        break;
-                    }
-                    if (intAmt > largestAmt) {
-                        largestAmt = intAmt;
-                        newScreenNum = i;
-                        newGC = gds[i].getDefaultConfiguration();
-                    }
+        for (int i = 0; i < gds.length; i++) {
+            X11GraphicsDevice device = (X11GraphicsDevice) gds[i];
+            Rectangle screenBounds = gds[i].getDefaultConfiguration().getBounds();
+            // Rescale screen size to native unscaled coordinates
+            screenBounds.width = device.scaleUp(screenBounds.width);
+            screenBounds.height = device.scaleUp(screenBounds.height);
+
+            Rectangle intersection = screenBounds.intersection(newBounds);
+            if (!intersection.isEmpty()) {
+                int area = intersection.width * intersection.height;
+                if (area > largestIntersection) {
+                    largestIntersection = area;
+                    newScreenNum = i;
+                    newGC = gds[i].getDefaultConfiguration();
+                    if (intersection.equals(newBounds)) break;
                 }
             }
-        } finally {
-            XToolkit.awtLock();
         }
+
+        Rectangle newScaledBounds = newBounds.getBounds();
+        if (XWindowPeer.RESIZE_WITH_SCALE) {
+            // Try to guess that after the window has been moved to another monitor and (probably)
+            // resized as a result, the majority of its area will still be on that new monitor.
+            // This is a guess since we cannot predict the result of the resize operation where
+            // the window manager has the final say.
+            boolean isMaximized = target instanceof Frame f && (f.getExtendedState() & Frame.MAXIMIZED_BOTH) != 0;
+            if (newScreenNum != curScreenNum && !isMaximized) {
+                X11GraphicsDevice device = (X11GraphicsDevice) gds[newScreenNum];
+                Rectangle screenBounds = newGC.getBounds();
+                // Rescale screen size to native unscaled coordinates
+                screenBounds.width = device.scaleUp(screenBounds.width);
+                screenBounds.height = device.scaleUp(screenBounds.height);
+                // Rescale window to new screen's scale
+                newScaledBounds.width = newBounds.width * device.getScaleFactor() / graphicsConfig.getScale();
+                newScaledBounds.height = newBounds.height * device.getScaleFactor() / graphicsConfig.getScale();
+                Rectangle intersection = screenBounds.intersection(newScaledBounds);
+                if (intersection.isEmpty() ||
+                        intersection.width * intersection.height <= newScaledBounds.width * newScaledBounds.height / 2) {
+                    newScreenNum = curScreenNum; // Don't move to the new screen
+                }
+            }
+        }
+
+        var device = (X11GraphicsDevice) newGC.getDevice();
+        Dimension newSize = newScaledBounds.getSize();
+        newSize.width = device.scaleDown(newSize.width);
+        newSize.height = device.scaleDown(newSize.height);
         if (newScreenNum != curScreenNum) {
             if (log.isLoggable(PlatformLogger.Level.FINEST)) {
                 log.finest("XWindowPeer: Moved to a new screen");
             }
-            executeDisplayChangedOnEDT(newGC);
+            var acc = AWTAccessor.getComponentAccessor();
+            syncSizeOnly = true;
+            acc.setSize(target, newSize.width, newSize.height);
+            acc.setGraphicsConfiguration(target, newGC);
+            syncSizeOnly = false;
         }
+
+        return newSize;
     }
 
     /**
@@ -737,38 +757,78 @@ class XWindowPeer extends XPanelPeer implements WindowPeer,
     public void paletteChanged() {
     }
 
-    private Point queryXLocation()
-    {
-        return XlibUtil.translateCoordinates(getContentWindow(), XlibWrapper
-                                             .RootWindow(XToolkit.getDisplay(),
-                                             getScreenNumber()),
-                                             new Point(0, 0), getScale());
+    void xSetSize(int width, int height) {
+        if (getWindow() == 0) {
+            insLog.warning("Attempt to resize uncreated window");
+            throw new IllegalStateException("Attempt to resize uncreated window");
+        }
+        if (insLog.isLoggable(PlatformLogger.Level.FINE)) {
+            insLog.fine("Setting size on " + this + " to " + width + "x" + height);
+        }
+        width = Math.max(MIN_SIZE, width);
+        height = Math.max(MIN_SIZE, height);
+        XToolkit.awtLock();
+        try {
+            XlibWrapper.XResizeWindow(XToolkit.getDisplay(), getWindow(),
+                    scaleUp(width), scaleUp(height));
+        } finally {
+            XToolkit.awtUnlock();
+        }
     }
 
-    protected Point getNewLocation(XConfigureEvent xe, int leftInset, int topInset) {
-        // Bounds of the window
-        Rectangle targetBounds = AWTAccessor.getComponentAccessor().getBounds(target);
+    class WindowLocation {
+        private final Point location; // Device space
+        private final boolean client;
+        WindowLocation(Point location, boolean client) {
+            this.location = location;
+            this.client = client;
+        }
+        Point getDeviceLocation() {
+            if (location == null) {
+                Point l = AWTAccessor.getComponentAccessor().getLocation(target);
+                l = scaleUp(l.x, l.y);
+                return l;
+            } else if (client) {
+                Insets insets = getRealUnscaledInsets();
+                return new Point(location.x - insets.left, location.y - insets.top);
+            } else {
+                return location;
+            }
+        }
+        Point getUserLocation() {
+            if (location == null) {
+                return AWTAccessor.getComponentAccessor().getLocation(target);
+            } else if (client) {
+                Insets insets = getRealUnscaledInsets();
+                return scaleDown(location.x - insets.left, location.y - insets.top);
+            } else {
+                return scaleDown(location.x, location.y);
+            }
+        }
+    }
 
+    WindowLocation queryXLocation() {
+        return new WindowLocation(XlibUtil.translateCoordinates(getContentWindow(),
+                XlibWrapper.RootWindow(XToolkit.getDisplay(), getScreenNumber()), 0, 0), false);
+    }
+
+    WindowLocation getNewLocation(XConfigureEvent xe) {
         int runningWM = XWM.getWMID();
-        Point newLocation = targetBounds.getLocation();
-        if (xe.get_send_event() || runningWM == XWM.NO_WM || XWM.isNonReparentingWM()) {
+        if (xe.get_send_event() ||
+                (ENABLE_REPARENTING_CHECK ? (runningWM == XWM.NO_WM || XWM.isNonReparentingWM()) : !isReparented())) {
             // Location, Client size + insets
-            newLocation = new Point(scaleDown(xe.get_x()) - leftInset,
-                                    scaleDown(xe.get_y()) - topInset);
+            return new WindowLocation(new Point(xe.get_x(), xe.get_y()), true);
         } else {
             // ICCCM 4.1.5 states that a real ConfigureNotify will be sent when
             // a window is resized but the client can not tell if the window was
             // moved or not. The client should consider the position as unknown
             // and use TranslateCoordinates to find the actual position.
-            Point xlocation = queryXLocation();
+            WindowLocation xlocation = queryXLocation();
             if (log.isLoggable(PlatformLogger.Level.FINE)) {
-                log.fine("New X location: {0}", xlocation);
+                log.fine("New X location: {0} ({1})", xlocation.location, xlocation.client ? "client" : "bounds");
             }
-            if (xlocation != null) {
-                newLocation = xlocation;
-            }
+            return xlocation;
         }
-        return newLocation;
     }
 
     /*
@@ -782,26 +842,31 @@ class XWindowPeer extends XPanelPeer implements WindowPeer,
         if (insLog.isLoggable(PlatformLogger.Level.FINE)) {
             insLog.fine(xe.toString());
         }
-        checkIfOnNewScreen(new Rectangle(scaleDown(xe.get_x()),
-                scaleDown(xe.get_y()),
-                scaleDown(xe.get_width()),
-                scaleDown(xe.get_height())));
 
-        Rectangle oldBounds = getBounds();
+        WindowLocation eventLocation = getNewLocation(xe);
+        Dimension eventDimension = new Dimension(xe.get_width(), xe.get_height());
+        boolean xinerama = XToolkit.localEnv.runningXinerama();
 
-        x = scaleDown(xe.get_x());
-        y = scaleDown(xe.get_y());
-        width = scaleDown(xe.get_width());
-        height = scaleDown(xe.get_height());
+        SunToolkit.executeOnEventHandlerThread(target, () -> {
+            Rectangle oldBounds = getBounds();
+            Dimension newSize = xinerama
+                    ? checkIfOnNewScreen(new Rectangle(eventLocation.getDeviceLocation(), eventDimension))
+                    : new Dimension(scaleDown(eventDimension.width), scaleDown(eventDimension.height));;
+            Point newUserLocation = eventLocation.getUserLocation();
+            x = newUserLocation.x;
+            y = newUserLocation.y;
+            width = newSize.width;
+            height = newSize.height;
 
-        if (!getBounds().getSize().equals(oldBounds.getSize())) {
-            AWTAccessor.getComponentAccessor().setSize(target, width, height);
-            postEvent(new ComponentEvent(target, ComponentEvent.COMPONENT_RESIZED));
-        }
-        if (!getBounds().getLocation().equals(oldBounds.getLocation())) {
-            AWTAccessor.getComponentAccessor().setLocation(target, x, y);
-            postEvent(new ComponentEvent(target, ComponentEvent.COMPONENT_MOVED));
-        }
+            if (!getBounds().getSize().equals(oldBounds.getSize())) {
+                AWTAccessor.getComponentAccessor().setSize(target, width, height);
+                postEvent(new ComponentEvent(target, ComponentEvent.COMPONENT_RESIZED));
+            }
+            if (!getBounds().getLocation().equals(oldBounds.getLocation())) {
+                AWTAccessor.getComponentAccessor().setLocation(target, x, y);
+                postEvent(new ComponentEvent(target, ComponentEvent.COMPONENT_MOVED));
+            }
+        });
     }
 
     final void requestXFocus(long time) {
@@ -899,6 +964,12 @@ class XWindowPeer extends XPanelPeer implements WindowPeer,
                         }
                     }
                     handleWindowFocusOut(oppositeWindow, xfe.get_serial());
+                }
+                if (XToolkit.isXWayland() && XAwtState.getGrabWindow() != null) {
+                    // under XWayland, pointer grab doesn't give us ability to receive button events for native Wayland
+                    // windows, so the logic in handleButtonPressRelease method won't work, and we need this workaround
+                    // to cancel the grab on switching to another application
+                    postEventToEventQueue(new sun.awt.UngrabEvent(getEventSource()));
                 }
             }
         }
@@ -1081,20 +1152,27 @@ class XWindowPeer extends XPanelPeer implements WindowPeer,
         }
     }
 
+    /*
+     * This decides on a mechanism to suppress newly created window from getting
+     * focus, if 'autoRequestFocus' is set to 'false'. The 'old' (historically
+     * used) way is to suppress WM_TAKE_FOCUS protocol temporarily, until the
+     * window is mapped. This approach doesn't work for i3 window manager
+     * though, as the latter doesn't track updates to WM_TAKE_FOCUS property
+     * (it's not required as per ICCCM specification). So another approach is
+     * used - setting _NET_WM_USER_TIME to 0, as specified in EWMH spec (see
+     * 'setUserTimeBeforeShowing' method).
+     */
+    private boolean shouldSuppressWmTakeFocus() {
+        int wmId = XWM.getWMID();
+        return wmId != XWM.I3_WM;
+    }
+
     @Override
     public void setVisible(boolean vis) {
         if (!isVisible() && vis) {
             isBeforeFirstMapNotify = true;
             winAttr.initialFocus = isAutoRequestFocus();
-            if (!winAttr.initialFocus) {
-                /*
-                 * It's easier and safer to temporary suppress WM_TAKE_FOCUS
-                 * protocol itself than to ignore WM_TAKE_FOCUS client message.
-                 * Because we will have to make the difference between
-                 * the message come after showing and the message come after
-                 * activation. Also, on Metacity, for some reason, we have _two_
-                 * WM_TAKE_FOCUS client messages when showing a frame/dialog.
-                 */
+            if (!winAttr.initialFocus && shouldSuppressWmTakeFocus()) {
                 suppressWmTakeFocus(true);
             }
         }
@@ -1103,6 +1181,15 @@ class XWindowPeer extends XPanelPeer implements WindowPeer,
             updateFocusability();
         }
         promoteDefaultPosition();
+        // To enable type-ahead for 'simple' windows, we initiate internal focus transfer to such a window even before
+        // it's mapped by a window manager. 'Simple' windows aren't natively focusable, so for this to work as expected
+        // we only need to be sure that the window will be mapped soon after we request it. There are known cases when
+        // window manager delays mapping the window for a long time (e.g. i3wm does this when another window is in
+        // full-screen mode), but no known cases when it does it for popup windows, so we hope that we're safe here with
+        // 'simple' windows.
+        if (vis && isSimpleWindow() && shouldFocusOnMapNotify()) {
+            requestInitialFocus();
+        }
         super.setVisible(vis);
         if (refreshChildsTransientFor) {
             for (Window child : ((Window) target).getOwnedWindows()) {
@@ -1151,9 +1238,47 @@ class XWindowPeer extends XPanelPeer implements WindowPeer,
         if (isOverrideRedirect() && vis) {
             updateChildrenSizes();
         }
+
+        /*
+         * Fix for 6457980/JBR-1762.
+         * When hiding an owned Window we should implicitly
+         * return focus to its owner because it won't
+         * receive WM_TAKE_FOCUS.
+         */
+        if (!vis && isSimpleWindow() && target == XKeyboardFocusManagerPeer.getInstance().getCurrentFocusedWindow()) {
+            // Use the same logic as in MacOS (see LWWindowPeer, was introduced in:
+            // 54bb2dd097 'JBR-1417 JBR 11 does not support chain of popups)'
+            Window targetOwner = ((Window)target).getOwner();
+            while (targetOwner != null && (targetOwner.getOwner() != null && !targetOwner.isFocusableWindow())) {
+                targetOwner = targetOwner.getOwner();
+            }
+
+            if (targetOwner != null) {
+                XWindowPeer xwndpeer = AWTAccessor.getComponentAccessor().getPeer(targetOwner);
+                if (xwndpeer != null) {
+                    xwndpeer.requestWindowFocus();
+                }
+            }
+        }
     }
 
     protected void suppressWmTakeFocus(boolean doSuppress) {
+    }
+
+    @Override
+    void setUserTimeBeforeShowing() {
+        if (XWM.getWMID() == XWM.KDE2_WM && isSimpleWindow() && ((Window)target).getType() == Window.Type.POPUP &&
+            !isInitialising()) {
+            // Workaround, to suppress blinking of taskbar icon, when hover popup is displayed for a background window
+            // Checking of initializing status of XBaseWindow class allows to avoid deadlock.
+            setUserTime(XToolkit.getCurrentServerTime(), false);
+        }
+        else if (winAttr.initialFocus || shouldSuppressWmTakeFocus()) {
+            super.setUserTimeBeforeShowing();
+        }
+        else {
+            setUserTime(0, false);
+        }
     }
 
     final boolean isSimpleWindow() {
@@ -1182,7 +1307,15 @@ class XWindowPeer extends XPanelPeer implements WindowPeer,
 
     boolean isOverrideRedirect() {
         return XWM.getWMID() == XWM.OPENLOOK_WM ||
-            Window.Type.POPUP.equals(getWindowType());
+            Window.Type.POPUP.equals(getWindowType()) && (!XWM.isKDE2() || isPopupMenuWindow());
+    }
+
+    private boolean isPopupMenuWindow() {
+        if (!(target instanceof JWindow)) return false;
+        Container contentPane = ((JWindow) target).getContentPane();
+        if (contentPane == null) return false;
+        Component[] components = contentPane.getComponents();
+        return components.length == 1 && components[0] instanceof JPopupMenu;
     }
 
     final boolean isOLWMDecorBug() {
@@ -1210,19 +1343,6 @@ class XWindowPeer extends XPanelPeer implements WindowPeer,
         removeRootPropertyEventDispatcher();
         mustControlStackPosition = false;
         super.dispose();
-
-        /*
-         * Fix for 6457980.
-         * When disposing an owned Window we should implicitly
-         * return focus to its decorated owner because it won't
-         * receive WM_TAKE_FOCUS.
-         */
-        if (isSimpleWindow()) {
-            if (target == XKeyboardFocusManagerPeer.getInstance().getCurrentFocusedWindow()) {
-                Window owner = getDecoratedOwner((Window)target);
-                ((XWindowPeer)AWTAccessor.getComponentAccessor().getPeer(owner)).requestWindowFocus();
-            }
-        }
     }
 
     @Override
@@ -1258,7 +1378,7 @@ class XWindowPeer extends XPanelPeer implements WindowPeer,
             return;
         }
 
-        final String desktopStartupId = XToolkit.getEnv("DESKTOP_STARTUP_ID");
+        final String desktopStartupId = XToolkit.getDesktopStartupId();
         if (desktopStartupId == null) {
             return;
         }
@@ -1320,21 +1440,34 @@ class XWindowPeer extends XPanelPeer implements WindowPeer,
         isUnhiding |= isWMStateNetHidden();
 
         super.handleMapNotifyEvent(xev);
-        if (!winAttr.initialFocus) {
+
+        if (!ENABLE_REPARENTING_CHECK && delayedModalBlocking) {
+            // case of non-re-parenting WM
+            // (for a re-parenting WM this should have been already done on ReparentNotify processing)
+            addToTransientFors(AWTAccessor.getComponentAccessor().getPeer(modalBlocker));
+            delayedModalBlocking = false;
+        }
+
+        if (isBeforeFirstMapNotify && !winAttr.initialFocus && shouldSuppressWmTakeFocus()) {
             suppressWmTakeFocus(false); // restore the protocol.
-            /*
-             * For some reason, on Metacity, a frame/dialog being shown
-             * without WM_TAKE_FOCUS protocol doesn't get moved to the front.
-             * So, we do it evidently.
-             */
-            XToolkit.awtLock();
-            try {
-                XlibWrapper.XRaiseWindow(XToolkit.getDisplay(), getWindow());
-            } finally {
-                XToolkit.awtUnlock();
+            if (!XWM.isKDE2()) {
+                /*
+                 * For some reason, on Metacity, a frame/dialog being shown
+                 * without WM_TAKE_FOCUS protocol doesn't get moved to the front.
+                 * So, we do it evidently.
+                 *
+                 * We don't do it on KDE, as raising a child window will also raise the parent one there,
+                 * and we don't want that.
+                 */
+                XToolkit.awtLock();
+                try {
+                    XlibWrapper.XRaiseWindow(XToolkit.getDisplay(), getWindow());
+                } finally {
+                    XToolkit.awtUnlock();
+                }
             }
         }
-        if (shouldFocusOnMapNotify()) {
+        if (!isSimpleWindow() && shouldFocusOnMapNotify() && !XWM.isWeston()) {
             focusLog.fine("Automatically request focus on window");
             requestInitialFocus();
         }
@@ -1533,7 +1666,9 @@ class XWindowPeer extends XPanelPeer implements WindowPeer,
                     }
                     modalBlocker = d;
 
-                    if (isReparented() || XWM.isNonReparentingWM()) {
+                    if (isReparented() ||
+                            ENABLE_REPARENTING_CHECK && XWM.isNonReparentingWM() ||
+                            !ENABLE_REPARENTING_CHECK && isMapped()) {
                         addToTransientFors(blockerPeer, javaToplevels);
                     } else {
                         delayedModalBlocking = true;
@@ -1544,8 +1679,12 @@ class XWindowPeer extends XPanelPeer implements WindowPeer,
                     }
                     modalBlocker = null;
 
-                    if (isReparented() || XWM.isNonReparentingWM()) {
-                        removeFromTransientFors();
+                    if (isReparented() ||
+                            ENABLE_REPARENTING_CHECK && XWM.isNonReparentingWM() ||
+                            !ENABLE_REPARENTING_CHECK && isMapped()) {
+                        if (FULL_MODAL_TRANSIENTS_CHAIN || haveCommonAncestor(target, d)) {
+                            removeFromTransientFors();
+                        }
                     } else {
                         delayedModalBlocking = false;
                     }
@@ -1587,7 +1726,7 @@ class XWindowPeer extends XPanelPeer implements WindowPeer,
         if (!allStates && (window.getWMState() != transientForWindow.getWMState())) {
             return;
         }
-        if (window.getScreenNumber() != transientForWindow.getScreenNumber()) {
+        if (screenOrDesktopDiffers(window, transientForWindow)) {
             return;
         }
         long bpw = window.getWindow();
@@ -1624,7 +1763,7 @@ class XWindowPeer extends XPanelPeer implements WindowPeer,
     void updateTransientFor() {
         int state = getWMState();
         XWindowPeer p = prevTransientFor;
-        while ((p != null) && ((p.getWMState() != state) || (p.getScreenNumber() != getScreenNumber()))) {
+        while ((p != null) && ((p.getWMState() != state) || screenOrDesktopDiffers(p, this))) {
             p = p.prevTransientFor;
         }
         if (p != null) {
@@ -1633,12 +1772,49 @@ class XWindowPeer extends XPanelPeer implements WindowPeer,
             restoreTransientFor(this);
         }
         XWindowPeer n = nextTransientFor;
-        while ((n != null) && ((n.getWMState() != state) || (n.getScreenNumber() != getScreenNumber()))) {
+        while ((n != null) && ((n.getWMState() != state) || screenOrDesktopDiffers(n, this))) {
             n = n.nextTransientFor;
         }
         if (n != null) {
             setToplevelTransientFor(n, this, false, false);
         }
+    }
+
+    private Long getDesktopId() {
+        XToolkit.awtLock();
+        try {
+            if (desktopIdInvalid) {
+                desktopIdInvalid = false;
+                desktopId = null;
+                WindowPropertyGetter getter =
+                        new WindowPropertyGetter(window, XA_NET_WM_DESKTOP, 0, 1, false, XAtom.XA_CARDINAL);
+                try {
+                    if (getter.execute() == XConstants.Success &&
+                            getter.getActualType() == XAtom.XA_CARDINAL &&
+                            getter.getActualFormat() == 32) {
+                        long ptr = getter.getData();
+                        if (ptr != 0) {
+                            desktopId = Native.getCard32(ptr);
+                        }
+                    }
+                } finally {
+                    getter.dispose();
+                }
+            }
+            return desktopId;
+        } finally {
+            XToolkit.awtUnlock();
+        }
+    }
+
+    private static boolean screenOrDesktopDiffers(XWindowPeer p1, XWindowPeer p2) {
+        if (p1.getScreenNumber() != p2.getScreenNumber()) return true;
+        if (!ENABLE_DESKTOP_CHECK) return false;
+        Long d1 = p1.getDesktopId();
+        if (d1 == null) return false;
+        Long d2 = p2.getDesktopId();
+        if (d2 == null) return false;
+        return !d1.equals(d2);
     }
 
     /*
@@ -1705,6 +1881,7 @@ class XWindowPeer extends XPanelPeer implements WindowPeer,
 
     private void addToTransientFors(XDialogPeer blockerPeer, Vector<XWindowPeer> javaToplevels)
     {
+        if (!FULL_MODAL_TRANSIENTS_CHAIN && !haveCommonAncestor(target, blockerPeer.target)) return;
         // blockerPeer chain iterator
         XWindowPeer blockerChain = blockerPeer;
         while (blockerChain.prevTransientFor != null) {
@@ -1937,6 +2114,7 @@ class XWindowPeer extends XPanelPeer implements WindowPeer,
             this.visible = visible;
             if (visible) {
                 applyWindowType();
+                setUserTimeBeforeShowing();
                 XlibWrapper.XMapRaised(XToolkit.getDisplay(), getWindow());
             } else {
                 XlibWrapper.XUnmapWindow(XToolkit.getDisplay(), getWindow());
@@ -2008,6 +2186,7 @@ class XWindowPeer extends XPanelPeer implements WindowPeer,
         cachedFocusableWindow = isFocusableWindow();
     }
 
+    XAtom XA_NET_WM_DESKTOP;
     XAtom XA_NET_WM_STATE;
     XAtomList net_wm_state;
     public XAtomList getNETWMState() {
@@ -2025,6 +2204,17 @@ class XWindowPeer extends XPanelPeer implements WindowPeer,
     }
 
     @Override
+    public void handlePropertyNotify(XEvent xev) {
+        super.handlePropertyNotify(xev);
+        XPropertyEvent ev = xev.get_xproperty();
+        if (ev.get_atom() == XA_NET_WM_DESKTOP.getAtom()) {
+            desktopIdInvalid = true;
+            if (ENABLE_DESKTOP_CHECK) {
+                updateTransientFor();
+            }
+        }
+    }
+
     public PropMwmHints getMWMHints() {
         if (mwm_hints == null) {
             mwm_hints = new PropMwmHints();
@@ -2076,10 +2266,9 @@ class XWindowPeer extends XPanelPeer implements WindowPeer,
     public void handleXCrossingEvent(XEvent xev) {
         XCrossingEvent xce = xev.get_xcrossing();
         if (grabLog.isLoggable(PlatformLogger.Level.FINE)) {
+            Point p = scaleDown(xce.get_x_root(), xce.get_y_root());
             grabLog.fine("{0}, when grabbed {1}, contains {2}",
-                         xce, isGrabbed(),
-                         containsGlobal(scaleDown(xce.get_x_root()),
-                                        scaleDown(xce.get_y_root())));
+                         xce, isGrabbed(), containsGlobal(p.x, p.y));
         }
         if (isGrabbed()) {
             // When window is grabbed, all events are dispatched to
@@ -2105,10 +2294,9 @@ class XWindowPeer extends XPanelPeer implements WindowPeer,
     public void handleMotionNotify(XEvent xev) {
         XMotionEvent xme = xev.get_xmotion();
         if (grabLog.isLoggable(PlatformLogger.Level.FINER)) {
+            Point p = scaleDown(xme.get_x_root(), xme.get_y_root());
             grabLog.finer("{0}, when grabbed {1}, contains {2}",
-                          xme, isGrabbed(),
-                          containsGlobal(scaleDown(xme.get_x_root()),
-                                         scaleDown(xme.get_y_root())));
+                          xme, isGrabbed(), containsGlobal(p.x, p.y));
         }
         if (isGrabbed()) {
             boolean dragging = false;
@@ -2133,8 +2321,7 @@ class XWindowPeer extends XPanelPeer implements WindowPeer,
                 // So, I do not want to implement complicated logic for better retargeting.
                 target = pressTarget.isVisible() ? pressTarget : this;
                 xme.set_window(target.getWindow());
-                Point localCoord = target.toLocal(scaleDown(xme.get_x_root()),
-                                                  scaleDown(xme.get_y_root()));
+                Point localCoord = target.toLocal(scaleDown(xme.get_x_root(), xme.get_y_root()));
                 xme.set_x(scaleUp(localCoord.x));
                 xme.set_y(scaleUp(localCoord.y));
             }
@@ -2150,8 +2337,8 @@ class XWindowPeer extends XPanelPeer implements WindowPeer,
 
             // note that we need to pass dragging events to the grabber (6390326)
             // see comment above for more information.
-            if (!containsGlobal(scaleDown(xme.get_x_root()),
-                                scaleDown(xme.get_y_root()))
+            Point p = scaleDown(xme.get_x_root(), xme.get_y_root());
+            if (!containsGlobal(p.x, p.y)
                     && !dragging) {
                 // Outside of Java
                 return;
@@ -2175,10 +2362,10 @@ class XWindowPeer extends XPanelPeer implements WindowPeer,
             return;
         }
         if (grabLog.isLoggable(PlatformLogger.Level.FINE)) {
+            Point p = scaleDown(xbe.get_x_root(), xbe.get_y_root());
             grabLog.fine("{0}, when grabbed {1}, contains {2} ({3}, {4}, {5}x{6})",
                          xbe, isGrabbed(),
-                         containsGlobal(scaleDown(xbe.get_x_root()),
-                                        scaleDown(xbe.get_y_root())),
+                         containsGlobal(p.x, p.y),
                          getAbsoluteX(), getAbsoluteY(),
                          getWidth(), getHeight());
         }
@@ -2206,8 +2393,7 @@ class XWindowPeer extends XPanelPeer implements WindowPeer,
                     // see 6390326 for more information.
                     target = pressTarget.isVisible() ? pressTarget : this;
                     xbe.set_window(target.getWindow());
-                    Point localCoord = target.toLocal(scaleDown(xbe.get_x_root()),
-                                                      scaleDown(xbe.get_y_root()));
+                    Point localCoord = target.toLocal(scaleDown(xbe.get_x_root(), xbe.get_y_root()));
                     xbe.set_x(scaleUp(localCoord.x));
                     xbe.set_y(scaleUp(localCoord.y));
                     pressTarget = this;
@@ -2221,9 +2407,9 @@ class XWindowPeer extends XPanelPeer implements WindowPeer,
                     // Target is either us or our content window -
                     // check that event is inside.  'Us' in case of
                     // shell will mean that this will also filter out press on title
+                    Point p = scaleDown(xbe.get_x_root(), xbe.get_y_root());
                     if ((target == this || target == getContentXWindow())
-                            && !containsGlobal(scaleDown(xbe.get_x_root()),
-                                               scaleDown(xbe.get_y_root())))
+                            && !containsGlobal(p.x, p.y))
                     {
                         // Outside this toplevel hierarchy
                         // According to the specification of UngrabEvent, post it
@@ -2337,5 +2523,70 @@ class XWindowPeer extends XPanelPeer implements WindowPeer,
     @Override
     public void updateWindow() {
         // no-op
+    }
+
+    boolean isTopMostWindow() {
+        long curChild = 0;
+        long curParent = window;
+        while (curParent != 0) {
+            XQueryTree qt = new XQueryTree(curParent);
+            try {
+                if (qt.execute() == 0) {
+                    return false;
+                }
+                if (curParent == qt.get_root()) {
+                    // children are reported in bottom-to-top order,
+                    // so we are checking the last one
+                    int nChildren = qt.get_nchildren();
+                    return nChildren > 0 && Native.getWindow(qt.get_children(), nChildren - 1) == curChild;
+                } else {
+                    // our window could have been re-parented by window manager,
+                    // so we should get to the direct child of the root window
+                    curChild = curParent;
+                    curParent = qt.get_parent();
+                }
+            } finally {
+                qt.dispose();
+            }
+        }
+        return false;
+    }
+
+    @Override
+    void syncBounds() {
+        Rectangle r = target.getBounds();
+        width = r.width;
+        height = r.height;
+        if (syncSizeOnly) {
+            xSetSize(width, height);
+        } else {
+            x = r.x;
+            y = r.y;
+            xSetBounds(x, y, width, height);
+        }
+        doValidateSurface();
+        layout();
+    }
+
+    @Override
+    public boolean updateGraphicsData(GraphicsConfiguration gc) {
+        if (super.updateGraphicsData(gc)) return true;
+        return false;
+    }
+
+    static boolean haveCommonAncestor(Component c1, Component c2) {
+        return getRootOwner(c1) == getRootOwner(c2);
+    }
+
+    static Component getRootOwner(Component c) {
+        while (c.getParent() != null) {
+            c = c.getParent();
+        }
+        return c;
+    }
+
+    void startMovingTogetherWithMouse(int mouseButton) {
+        setGrab(false);
+        XWM.getWM().startMovingWindowTogetherWithMouse(getParentTopLevel().getWindow(), getLastButtonPressAbsLocation(), mouseButton);
     }
 }

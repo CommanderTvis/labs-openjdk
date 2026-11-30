@@ -33,7 +33,11 @@ import java.io.FileInputStream;
 import java.io.FilenameFilter;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Hashtable;
@@ -61,7 +65,6 @@ import sun.util.logging.PlatformLogger;
  * methods that have to be implemented by specific implementations.
  */
 public abstract class SunFontManager implements FontSupport, FontManagerForSGE {
-
     private static class TTFilter implements FilenameFilter {
         public boolean accept(File dir,String name) {
             /* all conveniently have the same suffix length */
@@ -186,6 +189,8 @@ public abstract class SunFontManager implements FontSupport, FontManagerForSGE {
     private boolean loaded1dot0Fonts = false;
     boolean loadedAllFonts = false;
     boolean loadedAllFontFiles = false;
+    private HashSet<String> jreBundledFontFiles = new HashSet<>();
+    HashMap<String,String> jreFamilyMap = new HashMap<>();
     String[] jreOtherFontFiles;
     boolean noOtherJREFontFiles = false; // initial assumption.
 
@@ -195,6 +200,7 @@ public abstract class SunFontManager implements FontSupport, FontManagerForSGE {
     private String defaultFontName;
     private String defaultFontFileName;
     protected HashSet<String> registeredFontFiles = new HashSet<>();
+    protected static boolean versionCheckEnabled = false;
 
     private ArrayList<String> badFonts;
     /* fontPath is the location of all fonts on the system, excluding the
@@ -256,8 +262,36 @@ public abstract class SunFontManager implements FontSupport, FontManagerForSGE {
      */
     private static int maxSoftRefCnt = 10;
 
+    protected boolean JREFontsDirExists(String path) {
+        return new File(path).isDirectory();
+    }
+
+    private void initJREFontMap() {
+
+        /* Key is familyname+style value as an int.
+         * Value is filename containing the font.
+         * If no mapping exists, it means there is no font file for the style
+         * If the mapping exists but the file doesn't exist in the deferred
+         * list then it means its not installed.
+         * This looks like a lot of code and strings but if it saves even
+         * a single file being opened at JRE start-up there's a big payoff.
+         * Lucida Sans is probably the only important case as the others
+         * are rarely used. Consider removing the other mappings if there's
+         * no evidence they are useful in practice.
+         */
+        if (JREFontsDirExists(jreFontDirName)) {
+            String[] files = new File(jreFontDirName).list(getTrueTypeFilter());
+            Collections.addAll(jreBundledFontFiles, files);
+        }
+
+        jreFamilyMap.put("Roboto-Light", "Roboto Light");
+        jreFamilyMap.put("Roboto-Thin", "Roboto Thin");
+    }
+
     static {
         initStatic();
+        versionCheckEnabled = !Boolean.parseBoolean(
+                System.getProperty("java2d.font.noVersionCheck", "false"));
     }
 
     private static void initStatic() {
@@ -280,23 +314,17 @@ public abstract class SunFontManager implements FontSupport, FontManagerForSGE {
         maxSoftRefCnt = Integer.getInteger("sun.java2d.font.maxSoftRefs", 10);
     }
 
-    /**
-     * If the module image layout changes the location of JDK fonts,
-     * this will be updated to reflect that.
-     */
-    public static final String getJDKFontDir() {
-        return jreFontDirName;
-    }
-
-    public TrueTypeFont getEUDCFont() {
+    public List<Font2D> getAdditionalFallbackFonts() {
         // Overridden in Windows.
-        return null;
+        return List.of();
     }
 
     /* Initialise ptrs used by JNI methods */
     private static native void initIDs();
 
     protected SunFontManager() {
+        initJREFontMap();
+
         File badFontFile =
             new File(jreFontDirName + File.separator + "badfonts.txt");
         if (badFontFile.exists()) {
@@ -328,12 +356,7 @@ public abstract class SunFontManager implements FontSupport, FontManagerForSGE {
          * registerFonts method as on-screen these JRE fonts
          * always go through the JDK rasteriser.
          */
-        if (FontUtilities.isLinux) {
-            /* Linux font configuration uses these fonts */
-            registerFontDir(jreFontDirName);
-        }
-        registerFontsInDir(jreFontDirName, true, Font2D.JRE_RANK,
-                           true, false);
+        registerJREFonts();
 
         /* Create the font configuration and get any font path
          * that might be specified.
@@ -442,7 +465,7 @@ public abstract class SunFontManager implements FontSupport, FontManagerForSGE {
         }
 
         CompositeFont oldComp = (CompositeFont)handle.font2D;
-        PhysicalFont oldFont = oldComp.getSlotFont(0);
+        Font2D oldFont = oldComp.getSlotFont(0);
 
         if (family == null) {
             family = oldFont.getFamilyName(null);
@@ -452,16 +475,15 @@ public abstract class SunFontManager implements FontSupport, FontManagerForSGE {
         }
 
         Font2D newFont = findFont2D(family, style, NO_FALLBACK);
-        if (!(newFont instanceof PhysicalFont)) {
-            newFont = oldFont;
+        if (newFont == null) {
+            return handle;
         }
-        PhysicalFont physicalFont = (PhysicalFont)newFont;
         CompositeFont dialog2D =
             (CompositeFont)findFont2D("dialog", style, NO_FALLBACK);
         if (dialog2D == null) { /* shouldn't happen */
             return handle;
         }
-        CompositeFont compFont = new CompositeFont(physicalFont, dialog2D);
+        CompositeFont compFont = new CompositeFont(newFont, dialog2D);
         Font2DHandle newHandle = new Font2DHandle(compFont);
         return newHandle;
     }
@@ -647,7 +669,7 @@ public abstract class SunFontManager implements FontSupport, FontManagerForSGE {
                         newFont instanceof TrueTypeFont) {
                         TrueTypeFont oldTTFont = (TrueTypeFont)oldFont;
                         TrueTypeFont newTTFont = (TrueTypeFont)newFont;
-                        if (oldTTFont.fileSize >= newTTFont.fileSize) {
+                        if (isFontNewer(oldTTFont.getVersion(), newTTFont.getVersion())) {
                             return oldFont;
                         }
                     } else {
@@ -760,6 +782,10 @@ public abstract class SunFontManager implements FontSupport, FontManagerForSGE {
     }
 
     protected synchronized void registerDeferredJREFonts(String jreDir) {
+        if (!JREFontsDirExists(jreDir)) {
+            return;
+        }
+
         for (FontRegistrationInfo info : deferredFontFiles.values()) {
             if (info.fontFilePath != null &&
                 info.fontFilePath.startsWith(jreDir)) {
@@ -785,16 +811,19 @@ public abstract class SunFontManager implements FontSupport, FontManagerForSGE {
         if (noOtherJREFontFiles) {
             return null;
         }
-        synchronized (jreFontDirName) {
+        synchronized (jreBundledFontFiles) {
             if (jreOtherFontFiles == null) {
                 HashSet<String> otherFontFiles = new HashSet<>();
                 for (String deferredFile : deferredFontFiles.keySet()) {
                     File file = new File(deferredFile);
                     String dir = file.getParent();
+                    String fname = file.getName();
                     /* skip names which aren't absolute, aren't in the JRE
                      * directory, or are known Lucida fonts.
                      */
-                    if (dir == null || !dir.equals(jreFontDirName)) {
+                    if (dir == null ||
+                        !dir.equals(jreFontDirName) ||
+                        jreBundledFontFiles.contains(fname)) {
                         continue;
                     }
                     otherFontFiles.add(deferredFile);
@@ -826,6 +855,14 @@ public abstract class SunFontManager implements FontSupport, FontManagerForSGE {
 
     private PhysicalFont findOtherDeferredFont(String name, int style) {
         for (String fileName : deferredFontFiles.keySet()) {
+            File file = new File(fileName);
+            String dir = file.getParent();
+            String fname = file.getName();
+            if (dir != null &&
+                dir.equals(jreFontDirName) &&
+                jreBundledFontFiles.contains(fname)) {
+                continue;
+            }
             PhysicalFont physicalFont = initialiseDeferredFont(fileName);
             if (physicalFont != null &&
                 (physicalFont.getFontName(null).equalsIgnoreCase(name) ||
@@ -2782,12 +2819,8 @@ public abstract class SunFontManager implements FontSupport, FontManagerForSGE {
     /*
      * helper function for registerFonts
      */
-    private void addDirFonts(String dirName, File dirFile,
-                             FilenameFilter filter,
-                             int fontFormat, boolean useJavaRasterizer,
-                             int fontRank,
-                             boolean defer, boolean resolveSymLinks) {
-        String[] ls = dirFile.list(filter);
+    private void addDirFonts(String[] ls, int fontFormat, boolean useJavaRasterizer,
+                             int fontRank, boolean defer, boolean resolveSymLinks) {
         if (ls == null || ls.length == 0) {
             return;
         }
@@ -2795,8 +2828,8 @@ public abstract class SunFontManager implements FontSupport, FontManagerForSGE {
         String[][] nativeNames = new String[ls.length][];
         int fontCount = 0;
 
-        for (int i=0; i < ls.length; i++ ) {
-            File theFile = new File(dirFile, ls[i]);
+        for (String file : ls) {
+            File theFile = new File(file);
             String fullName = null;
             if (resolveSymLinks) {
                 try {
@@ -2805,7 +2838,7 @@ public abstract class SunFontManager implements FontSupport, FontManagerForSGE {
                 }
             }
             if (fullName == null) {
-                fullName = dirName + File.separator + ls[i];
+                fullName = file;
             }
 
             // REMIND: case compare depends on platform
@@ -2933,25 +2966,101 @@ public abstract class SunFontManager implements FontSupport, FontManagerForSGE {
         registerFontsInDir(dirName, true, Font2D.JRE_RANK, true, false);
     }
 
+    private String[] addPathToFiles(FilenameFilter filter, String path) {
+        String[] filteredFiles = (new File(path)).list(filter);
+        if (filteredFiles == null) {
+            return new String[0];
+        }
+        return Arrays.stream(filteredFiles).map((name) -> (path + File.separator + name)).toArray(String[]::new);
+    }
+
     // MACOSX begin -- need to access this in subclass
     protected void registerFontsInDir(String dirName, boolean useJavaRasterizer,
     // MACOSX end
                                     int fontRank,
                                     boolean defer, boolean resolveSymLinks) {
-        File pathFile = new File(dirName);
-        addDirFonts(dirName, pathFile, ttFilter,
+        addDirFonts(addPathToFiles(ttFilter, dirName),
                     FONTFORMAT_TRUETYPE, useJavaRasterizer,
                     fontRank==Font2D.UNKNOWN_RANK ?
                     Font2D.TTF_RANK : fontRank,
                     defer, resolveSymLinks);
-        addDirFonts(dirName, pathFile, t1Filter,
+        addDirFonts(addPathToFiles(t1Filter, dirName),
                     FONTFORMAT_TYPE1, useJavaRasterizer,
                     fontRank==Font2D.UNKNOWN_RANK ?
                     Font2D.TYPE1_RANK : fontRank,
                     defer, resolveSymLinks);
     }
 
-    protected void registerFontDir(String path) {
+    protected String getTrueTypeVersion(String path) {
+        try {
+            return (new TrueTypeFont(path, null, 0, false, false)).getVersion();
+        } catch (FontFormatException e) {
+            return "0";
+        }
+    }
+
+    // SunFontManager could be extended outside JBR scope (e.g. IdeFontManager) therefore default implementation of this
+    // method needed for compatibility. Returning of "0" repeats the logic of setting field versionCheckEnabled to false
+    protected String getSystemFontVersion(TrueTypeFont bundledFont) {
+        return "0";
+    }
+
+    protected void loadJREFonts(String[] fonts) {
+        addDirFonts(fonts, FONTFORMAT_TRUETYPE, true,
+                Font2D.JRE_RANK, true, false);
+    }
+
+    protected static int fontVersionComparator(String versionFirst, String versionSecond) {
+        return Arrays.compare(versionFirst.split("\\."), versionSecond.split("\\."),
+                Comparator.comparing(BigInteger::new));
+    }
+
+    private boolean isFontNewer(String versionFirst, String versionSecond) {
+        return fontVersionComparator(versionFirst, versionSecond) > 0;
+    }
+
+    protected void registerJREFonts() {
+        List<String> fontsToLoad = new ArrayList<>();
+        PlatformLogger logger = FontUtilities.getLogger();
+        boolean isLogging = logger != null && FontUtilities.isLogging();
+
+        if (!versionCheckEnabled && isLogging) {
+            logger.info("Skip version checking in font loading");
+        }
+
+        for (String fontName : jreBundledFontFiles) {
+            boolean loadFont = true;
+            String bundledVersion = "unknown";
+            String systemVersion = "0";
+            String path = jreFontDirName + File.separator + fontName;
+            if (versionCheckEnabled) {
+                try {
+                    TrueTypeFont bundledFont = new TrueTypeFont(path, null, 0, false, false);
+                    bundledVersion = bundledFont.getVersion();
+                    systemVersion = getSystemFontVersion(bundledFont);
+
+                    if (isFontNewer(systemVersion, bundledVersion)) {
+                        if (isLogging) {
+                            logger.info("Skip loading " + fontName + ", newer version font on platform were detected. " +
+                                    "System version = " + systemVersion + ", Bundled version = " + bundledVersion + ".");
+                        }
+                        loadFont = false;
+                    }
+                } catch (FontFormatException e) {
+                    if (isLogging) {
+                        logger.warning("Internal error have appeared while reading bundled font " + fontName + ".");
+                    }
+                }
+            }
+            if (loadFont) {
+                fontsToLoad.add(path);
+                if (isLogging) {
+                    logger.info("Loaded " + fontName + " (" + bundledVersion + ")");
+                }
+            }
+        }
+
+        loadJREFonts(fontsToLoad.toArray(new String[0]));
     }
 
     /**

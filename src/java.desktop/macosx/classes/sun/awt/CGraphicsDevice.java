@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2012, 2024, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2012–2026, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -40,12 +40,15 @@ import sun.java2d.SunGraphicsEnvironment;
 import sun.java2d.MacOSFlags;
 import sun.java2d.metal.MTLGraphicsConfig;
 import sun.java2d.opengl.CGLGraphicsConfig;
+import sun.lwawt.FullScreenCapable;
+import sun.util.logging.PlatformLogger;
 
 import static java.awt.peer.ComponentPeer.SET_BOUNDS;
 
 public final class CGraphicsDevice extends GraphicsDevice
         implements DisplayChangedListener {
 
+    private static final PlatformLogger logger = PlatformLogger.getLogger(CGraphicsDevice.class.getName());
     /**
      * CoreGraphics display ID. This identifier can become non-valid at any time
      * therefore methods, which is using this id should be ready to it.
@@ -53,12 +56,12 @@ public final class CGraphicsDevice extends GraphicsDevice
     private volatile int displayID;
     private volatile double xResolution;
     private volatile double yResolution;
+    private volatile boolean isMirroring;
     private volatile Rectangle bounds;
     private volatile int scale;
+    private volatile Insets screenInsets;
 
     private GraphicsConfiguration config;
-    private static boolean metalPipelineEnabled = false;
-    private static boolean oglPipelineEnabled = false;
 
 
     // Save/restore DisplayMode for the Full Screen mode
@@ -68,68 +71,32 @@ public final class CGraphicsDevice extends GraphicsDevice
     public CGraphicsDevice(final int displayID) {
         this.displayID = displayID;
         this.initialMode = getDisplayMode();
+        StringBuilder errorMessage = new StringBuilder();
 
-        if (MacOSFlags.isMetalEnabled()) {
-            // Try to create MTLGraphicsConfig, if it fails,
-            // try to create CGLGraphicsConfig as a fallback
-            this.config = MTLGraphicsConfig.getConfig(this, displayID);
+        this.config = CGraphicsEnvironment.usingMetalPipeline() ?
+                MTLGraphicsConfig.getConfig(this, displayID, errorMessage) :
+                CGLGraphicsConfig.getConfig(this);
 
-            if (this.config != null) {
-                metalPipelineEnabled = true;
-            } else {
-                // Try falling back to OpenGL pipeline
-                if (MacOSFlags.isMetalVerbose()) {
-                    System.out.println("Metal rendering pipeline" +
-                        " initialization failed,using OpenGL" +
-                        " rendering pipeline");
-                }
-
-                this.config = CGLGraphicsConfig.getConfig(this);
-
-                if (this.config != null) {
-                    oglPipelineEnabled = true;
-                }
+        if (this.config == null) {
+            if (MacOSFlags.isMetalVerbose() || MacOSFlags.isOGLVerbose()) {
+                System.out.println(MacOSFlags.getRenderPipelineName() +
+                        " rendering pipeline initialization failed");
             }
+            throw new IllegalStateException("Error - unable to initialize " +
+                    MacOSFlags.getRenderPipelineName());
         } else {
-            // Try to create CGLGraphicsConfig, if it fails,
-            // try to create MTLGraphicsConfig as a fallback
-            this.config = CGLGraphicsConfig.getConfig(this);
-
-            if (this.config != null) {
-                oglPipelineEnabled = true;
-            } else {
-                // Try falling back to Metal pipeline
-                if (MacOSFlags.isOGLVerbose()) {
-                    System.out.println("OpenGL rendering pipeline" +
-                        " initialization failed,using Metal" +
-                        " rendering pipeline");
-                }
-
-                this.config = MTLGraphicsConfig.getConfig(this, displayID);
-
-                if (this.config != null) {
-                    metalPipelineEnabled = true;
-                }
+            if (MacOSFlags.isMetalVerbose() || MacOSFlags.isOGLVerbose()) {
+                System.out.println(MacOSFlags.getRenderPipelineName() +
+                        " pipeline enabled on screen " + displayID);
             }
         }
 
-        if (!metalPipelineEnabled && !oglPipelineEnabled) {
-            // This indicates fallback to other rendering pipeline also failed.
-            // Should never reach here
-            throw new InternalError("Error - unable to initialize any" +
-                " rendering pipeline.");
-        }
-
-        if (metalPipelineEnabled && MacOSFlags.isMetalVerbose()) {
-            System.out.println("Metal pipeline enabled on screen " + displayID);
-        } else if (oglPipelineEnabled && MacOSFlags.isOGLVerbose()) {
-            System.out.println("OpenGL pipeline enabled on screen " + displayID);
-        }
-
-        // initializes default device state, might be redundant step since we
-        // call "displayChanged()" later anyway, but we do not want to leave the
-        // device in an inconsistent state after construction
+        // [JBR] we don't call displayChanged after creating a device, so call it here.
         displayChanged();
+    }
+
+    int getDisplayID() {
+        return displayID;
     }
 
     /**
@@ -175,18 +142,16 @@ public final class CGraphicsDevice extends GraphicsDevice
         return yResolution;
     }
 
+    public boolean isMirroring() {
+        return isMirroring;
+    }
+
     Rectangle getBounds() {
         return bounds.getBounds();
     }
 
     public Insets getScreenInsets() {
-        // the insets are queried synchronously and are not cached
-        // since there are no Quartz or Cocoa means to receive notifications
-        // on insets changes (e.g. when the Dock is resized):
-        // the existing CGDisplayReconfigurationCallBack is not notified
-        // as well as the NSApplicationDidChangeScreenParametersNotification
-        // is fired on the Dock location changes only
-        return nativeGetScreenInsets(displayID);
+        return screenInsets;
     }
 
     public int getScaleFactor() {
@@ -208,10 +173,34 @@ public final class CGraphicsDevice extends GraphicsDevice
     public void displayChanged() {
         xResolution = nativeGetXResolution(displayID);
         yResolution = nativeGetYResolution(displayID);
+        isMirroring = nativeIsMirroring(displayID);
         bounds = nativeGetBounds(displayID).getBounds(); //does integer rounding
+        screenInsets = nativeGetScreenInsets(displayID);
         initScaleFactor();
         resizeFSWindow(getFullScreenWindow(), bounds);
         //TODO configs?
+    }
+
+    /**
+     * @return false if display parameters were changed, so we need to recreate the device.
+     */
+    boolean updateDevice() {
+        int s = scale;
+        double xr = xResolution, yr = yResolution;
+        boolean m = isMirroring;
+        var b = bounds;
+        displayChanged();
+        return s == scale && xr == xResolution && yr == yResolution && m == isMirroring && b.equals(bounds);
+    }
+
+    public void displayParametersChanged() {
+        Insets newScreenInsets = nativeGetScreenInsets(displayID);
+        if (!newScreenInsets.equals(screenInsets)) {
+            if (logger.isLoggable(PlatformLogger.Level.FINE)) {
+                logger.fine("Screen insets for display(" + displayID + ") changed " + screenInsets + "->" + newScreenInsets);
+            }
+            screenInsets = newScreenInsets;
+        }
     }
 
     @Override
@@ -360,11 +349,8 @@ public final class CGraphicsDevice extends GraphicsDevice
         }
     }
 
-    public static boolean usingMetalPipeline() {
-        return metalPipelineEnabled;
-    }
-
     private void initScaleFactor() {
+        int _scale = scale;
         if (SunGraphicsEnvironment.isUIScaleEnabled()) {
             double debugScale = SunGraphicsEnvironment.getDebugScale();
             scale = (int) (debugScale >= 1
@@ -372,6 +358,9 @@ public final class CGraphicsDevice extends GraphicsDevice
                     : nativeGetScaleFactor(displayID));
         } else {
             scale = 1;
+        }
+        if (_scale != scale && logger.isLoggable(PlatformLogger.Level.FINE)) {
+            logger.fine("current scale = " + _scale + ", new scale = " + scale + " (" + this + ")");
         }
     }
 
@@ -388,6 +377,8 @@ public final class CGraphicsDevice extends GraphicsDevice
     private static native double nativeGetXResolution(int displayID);
 
     private static native double nativeGetYResolution(int displayID);
+
+    private static native boolean nativeIsMirroring(int displayID);
 
     private static native Insets nativeGetScreenInsets(int displayID);
 

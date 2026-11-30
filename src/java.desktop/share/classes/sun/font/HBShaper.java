@@ -48,6 +48,7 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.invoke.VarHandle;
 
+import java.util.Map;
 import java.util.Optional;
 import java.util.WeakHashMap;
 
@@ -198,8 +199,10 @@ public class HBShaper {
             JAVA_INT,    // baseIndex
             JAVA_FLOAT,  // startX
             JAVA_FLOAT,  // startY
-            JAVA_INT,    // flags,
+            JAVA_INT,    // direction
+            ADDRESS,     // features
             JAVA_INT,    // slot,
+            JAVA_INT,    // slotShift,
             ADDRESS,     // ptr to harfbuzz font_funcs object.
             ADDRESS);    // store_results_fn
 
@@ -280,6 +283,7 @@ public class HBShaper {
         FunctionDescriptor store_layout_fd =
            FunctionDescriptor.ofVoid(
                    JAVA_INT,               // slot
+                   JAVA_INT,               // slotShift
                    JAVA_INT,               // baseIndex
                    JAVA_INT,               // offset
                    JAVA_FLOAT,             // startX
@@ -339,6 +343,7 @@ public class HBShaper {
 
         Font2D font2D = scopedVars.get().font();
         int glyphID = font2D.charToGlyphRaw(unicode);
+        if (glyphID < 0) glyphID = 0;
         @SuppressWarnings("restricted")
         MemorySegment glyphIDPtr = glyph.reinterpret(4);
         glyphIDPtr.setAtIndex(JAVA_INT, 0, glyphID);
@@ -355,6 +360,7 @@ public class HBShaper {
     ) {
         Font2D font2D = scopedVars.get().font();
         int glyphID = font2D.charToVariationGlyphRaw(unicode, variation_selector);
+        if (glyphID < 0) glyphID = 0;
         @SuppressWarnings("restricted")
         MemorySegment glyphIDPtr = glyph.reinterpret(4);
         glyphIDPtr.setAtIndex(JAVA_INT, 0, glyphID);
@@ -451,8 +457,10 @@ public class HBShaper {
         int limit,
         int baseIndex,
         Point2D.Float startPt,
-        int flags,
-        int slot) {
+        boolean ltrDirection,
+        String features,
+        int slot,
+        int slotShift) {
 
         /*
          * ScopedValue is needed so that call backs into Java during
@@ -469,12 +477,13 @@ public class HBShaper {
                 float startY = (float)startPt.getY();
 
                 MemorySegment matrix = arena.allocateFrom(JAVA_FLOAT, mat);
-                MemorySegment chars = arena.allocateFrom(JAVA_CHAR, text);
+                MemorySegment textChars = arena.allocateFrom(JAVA_CHAR, text);
+                MemorySegment featuresChars = arena.allocateFrom(features);
 
                 jdk_hb_shape_handle.invokeExact(
-                     ptSize, matrix, hbface, chars, text.length,
+                     ptSize, matrix, hbface, textChars, text.length,
                      script, offset, limit,
-                     baseIndex, startX, startY, flags, slot,
+                     baseIndex, startX, startY, ltrDirection ? 1 : 0, featuresChars, slot, slotShift,
                      hb_jdk_font_funcs_struct,
                      store_layout_results_stub);
             } catch (Throwable t) {
@@ -590,6 +599,7 @@ public class HBShaper {
     /* Upcall to receive results of layout */
     private static void store_layout_results(
         int slot,
+        int slotShift,
         int baseIndex,
         int offset,
         float startX,
@@ -631,7 +641,7 @@ public class HBShaper {
              int cluster = (int)clusterHandle.get(glyphInfoArr, (long)i) - offset;
              gvdata._indices[storei] = baseIndex + cluster;
              int codePoint = (int)codePointHandle.get(glyphInfoArr, (long)i);
-             gvdata._glyphs[storei] = (slot | codePoint);
+             gvdata._glyphs[storei] = (codePoint << slotShift) | slot;
              int x_offset = (int)x_offsetHandle.get(glyphPosArr, (long)i);
              int y_offset = (int)y_offsetHandle.get(glyphPosArr, (long)i);
              gvdata._positions[(storei*2)]   = startX + x + (x_offset * scale);

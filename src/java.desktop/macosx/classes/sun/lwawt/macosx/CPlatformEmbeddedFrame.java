@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2011, 2022, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2011–2026, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -28,11 +28,12 @@ package sun.lwawt.macosx;
 import java.awt.*;
 import java.awt.event.FocusEvent;
 
-import sun.awt.CGraphicsDevice;
+import sun.awt.CGraphicsEnvironment;
 import sun.java2d.SurfaceData;
 import sun.java2d.metal.MTLLayer;
 import sun.java2d.opengl.CGLLayer;
 import sun.lwawt.LWWindowPeer;
+import sun.lwawt.LWWindowPeerAPI;
 import sun.lwawt.PlatformWindow;
 import sun.util.logging.PlatformLogger;
 
@@ -53,12 +54,12 @@ public class CPlatformEmbeddedFrame implements PlatformWindow {
     private volatile int screenY;
 
     @Override // PlatformWindow
-    public void initialize(Window target, final LWWindowPeer peer, PlatformWindow owner) {
-        this.peer = peer;
-        if (CGraphicsDevice.usingMetalPipeline()) {
-            this.windowLayer = new MTLLayer(peer);
+    public void initialize(Window target, final LWWindowPeerAPI peer, PlatformWindow owner) {
+        this.peer = (LWWindowPeer) peer;
+        if (CGraphicsEnvironment.usingMetalPipeline()) {
+            this.windowLayer = new MTLLayer(this.peer);
         } else {
-            this.windowLayer = new CGLLayer(peer);
+            this.windowLayer = new CGLLayer(this.peer);
         }
         this.target = (CEmbeddedFrame)target;
     }
@@ -203,5 +204,10 @@ public class CPlatformEmbeddedFrame implements PlatformWindow {
     @Override
     public boolean isUnderMouse() {
         throw new RuntimeException("Not implemented");
+    }
+
+    @Override
+    public long getWindowHandle() {
+        return 0;
     }
 }

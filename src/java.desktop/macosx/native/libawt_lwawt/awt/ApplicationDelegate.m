@@ -37,6 +37,7 @@
 #import "ThreadUtilities.h"
 #import "NSApplicationAWT.h"
 #import "JNIUtilities.h"
+#import "AWTWindow.h"
 
 #pragma mark App Menu helpers
 
@@ -279,6 +280,11 @@ AWT_ASSERT_APPKIT_THREAD;
     [ctr addObserver:clz selector:@selector(_appDidDeactivate) name:NSApplicationDidResignActiveNotification object:nil];
     [ctr addObserver:clz selector:@selector(_appDidHide) name:NSApplicationDidHideNotification object:nil];
     [ctr addObserver:clz selector:@selector(_appDidUnhide) name:NSApplicationDidUnhideNotification object:nil];
+    [ctr addObserver:clz selector:@selector(_didChangeScreenParameters) name:NSApplicationDidChangeScreenParametersNotification object:nil];
+    [[[NSWorkspace sharedWorkspace] notificationCenter] addObserver:[AWTWindow class]
+                                                           selector:@selector(activeSpaceDidChange)
+                                                               name:NSWorkspaceActiveSpaceDidChangeNotification
+                                                             object:nil];
 
     return self;
 }
@@ -395,16 +401,20 @@ AWT_ASSERT_APPKIT_THREAD;
     return NSPrintingSuccess;
 }
 
+#define TRACE_NOTIFY    0
+
 // Open app handler, registered in -init
 + (void)_notifyJava:(jint)notificationType {
 AWT_ASSERT_APPKIT_THREAD;
+    if (TRACE_NOTIFY) NSLog(@"ApplicationDelegate._notifyJava: enter (%d)", notificationType);
 
-    //fprintf(stderr,"jm_handleOpenApplication\n");
     JNIEnv *env = [ThreadUtilities getJNIEnv];
     GET_APPEVENTHANDLER_CLASS();
     DECLARE_STATIC_METHOD(jm_handleNativeNotification, sjc_AppEventHandler, "handleNativeNotification", "(I)V");
     (*env)->CallStaticVoidMethod(env, sjc_AppEventHandler, jm_handleNativeNotification, notificationType);
     CHECK_EXCEPTION();
+
+    if (TRACE_NOTIFY) NSLog(@"ApplicationDelegate._notifyJava: exit (%d)", notificationType);
 }
 
 // About menu handler
@@ -522,6 +532,10 @@ AWT_ASSERT_APPKIT_THREAD;
             NSLog(@"EAWT attempting to register for unknown notification: %d", (int)notificationType);
             break;
     }
+}
+
++ (void)_didChangeScreenParameters {
+    [ApplicationDelegate _notifyJava:com_apple_eawt__AppEventHandler_NOTIFY_SCREEN_CHANGE_PARAMETERS];
 }
 
 // Retrieves the menu to be attached to the Dock icon (AppKit callback)

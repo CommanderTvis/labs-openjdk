@@ -370,6 +370,9 @@ public abstract class WComponentPeer extends WObjectPeer
                 if (!isLayouting && ! paintPending) {
                     paintArea.paint(target,shouldClearRectBeforePaint());
                 }
+                if (surfaceData instanceof D3DSurfaceData.D3DWindowSurfaceData d3DWindowSurfaceData) {
+                    d3DWindowSurfaceData.displayContent(0, 0, 0, 0);
+                }
                 return;
             case FocusEvent.FOCUS_LOST:
             case FocusEvent.FOCUS_GAINED:
@@ -726,7 +729,7 @@ public abstract class WComponentPeer extends WObjectPeer
         int result = WKeyboardFocusManagerPeer
             .shouldNativelyFocusHeavyweight((Component)target, lightweightChild,
                                             temporary, focusedWindowChangeAllowed,
-                                            time, cause);
+                                            time, cause, true);
 
         switch (result) {
           case WKeyboardFocusManagerPeer.SNFH_FAILURE:

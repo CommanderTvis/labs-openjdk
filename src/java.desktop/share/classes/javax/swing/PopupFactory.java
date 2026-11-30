@@ -46,6 +46,7 @@ import java.util.Map;
 
 import sun.awt.EmbeddedFrame;
 import sun.awt.OSInfo;
+import sun.awt.SunToolkit;
 import sun.swing.SwingAccessor;
 
 import static javax.swing.ClientPropertyKey.PopupFactory_FORCE_HEAVYWEIGHT_POPUP;
@@ -241,6 +242,10 @@ public class PopupFactory {
      */
     private int getPopupType(Component owner, Component contents,
                              int ownerX, int ownerY) {
+        if (PopupFactory.isPopupPositionedRelatively()) {
+            return HEAVY_WEIGHT_POPUP;
+        }
+
         int popupType = getPopupType();
 
         if (owner == null || invokerInHeavyWeightPopup(owner)) {
@@ -288,8 +293,9 @@ public class PopupFactory {
             return getMediumWeightPopup(owner, contents, ownerX, ownerY);
         case HEAVY_WEIGHT_POPUP:
             Popup popup = getHeavyWeightPopup(owner, contents, ownerX, ownerY);
-            if ((OSInfo.getOSType() == OSInfo.OSType.MACOSX) && (owner != null) &&
-                (EmbeddedFrame.getAppletIfAncestorOf(owner) != null)) {
+            if (isPopupPositionedRelatively()) {
+                // Or else there are positioning artifacts when moving between monitors
+                // with a different scale and -Dsun.java2d.uiScale=N was specified.
                 ((HeavyWeightPopup)popup).setCacheEnabled(false);
             }
             return popup;
@@ -391,9 +397,13 @@ public class PopupFactory {
                 }
             }
 
+            Toolkit toolkit = Toolkit.getDefaultToolkit();
             if (popup == null ||
                 ((JWindow) popup.getComponent())
-                 .getFocusableWindowState() != focusPopup) {
+                 .getFocusableWindowState() != focusPopup ||
+                (toolkit instanceof SunToolkit) &&
+                        (((SunToolkit) toolkit).popupMenusAreSpecial()) &&
+                        popup.isPopupMenu() != (contents instanceof JPopupMenu)) {
 
                 if(popup != null) {
                     // The recycled popup can't serve us well
@@ -415,6 +425,11 @@ public class PopupFactory {
             }
 
             return popup;
+        }
+
+        private boolean isPopupMenu() {
+            Component[] components = ((JWindow) getComponent()).getContentPane().getComponents();
+            return components.length == 1 && components[0] instanceof JPopupMenu;
         }
 
         /**
@@ -1026,5 +1041,10 @@ public class PopupFactory {
                 super(new BorderLayout());
             }
         }
+    }
+
+    static boolean isPopupPositionedRelatively() {
+        final Toolkit toolkit = Toolkit.getDefaultToolkit();
+        return toolkit != null && toolkit.getClass().getName().equals("sun.awt.wl.WLToolkit");
     }
 }

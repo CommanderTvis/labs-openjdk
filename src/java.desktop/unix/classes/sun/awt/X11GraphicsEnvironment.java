@@ -27,6 +27,7 @@ package sun.awt;
 
 import java.awt.AWTError;
 import java.awt.GraphicsDevice;
+import java.awt.Point;
 import java.lang.ref.WeakReference;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
@@ -51,7 +52,7 @@ import sun.java2d.xr.XRSurfaceData;
  * @see GraphicsDevice
  * @see java.awt.GraphicsConfiguration
  */
-public final class X11GraphicsEnvironment extends SunGraphicsEnvironment {
+public final class X11GraphicsEnvironment extends SunGraphicsEnvironment implements HiDPIInfoProvider {
 
     static {
         initStatic();
@@ -69,6 +70,7 @@ public final class X11GraphicsEnvironment extends SunGraphicsEnvironment {
         if (!isHeadless()) {
             // first check the OGL system property
             boolean glxRequested = false;
+            boolean glxRecommended = false;
             String prop = System.getProperty("sun.java2d.opengl");
             if (prop != null) {
                 if (prop.equals("true") || prop.equals("t")) {
@@ -77,13 +79,16 @@ public final class X11GraphicsEnvironment extends SunGraphicsEnvironment {
                     glxRequested = true;
                     glxVerbose = true;
                 }
+            } else if (openGLRecommended()) {
+                glxRequested = true;
+                glxRecommended = true;
             }
 
             // Now check for XRender system property
             boolean xRenderRequested = true;
             boolean xRenderIgnoreLinuxVersion = false;
             String xProp = System.getProperty("sun.java2d.xrender");
-                if (xProp != null) {
+            if (xProp != null) {
                 if (xProp.equals("false") || xProp.equals("f")) {
                     xRenderRequested = false;
                 } else if (xProp.equals("True") || xProp.equals("T")) {
@@ -91,7 +96,7 @@ public final class X11GraphicsEnvironment extends SunGraphicsEnvironment {
                     xRenderVerbose = true;
                 }
 
-                if (xProp.equalsIgnoreCase("t") || xProp.equalsIgnoreCase("true")) {
+                if(xProp.equalsIgnoreCase("t") || xProp.equalsIgnoreCase("true")) {
                     xRenderIgnoreLinuxVersion = true;
                 }
             }
@@ -101,11 +106,11 @@ public final class X11GraphicsEnvironment extends SunGraphicsEnvironment {
 
             // only attempt to initialize GLX if it was requested
             if (glxRequested) {
-                glxAvailable = initGLX();
+                glxAvailable = initGLX(glxRecommended);
                 if (glxVerbose && !glxAvailable) {
                     System.out.println(
-                        "Could not enable OpenGL " +
-                        "pipeline (GLX 1.3 not available)");
+                            "Could not enable OpenGL " +
+                            "pipeline (GLX 1.3 not available)");
                 }
             }
 
@@ -114,7 +119,7 @@ public final class X11GraphicsEnvironment extends SunGraphicsEnvironment {
                 xRenderAvailable = initXRender(xRenderVerbose, xRenderIgnoreLinuxVersion);
                 if (xRenderVerbose && !xRenderAvailable) {
                     System.out.println(
-                                 "Could not enable XRender pipeline");
+                            "Could not enable XRender pipeline");
                 }
             }
 
@@ -124,11 +129,21 @@ public final class X11GraphicsEnvironment extends SunGraphicsEnvironment {
         }
     }
 
+    private static boolean isVMWare() {
+        final String virtName = System.getProperty("jbr.virtualization.information");
+        return virtName != null && virtName.equals("VMWare virtualization");
+    }
+
+    private static boolean openGLRecommended() {
+        final String sessionType = System.getenv("XDG_SESSION_TYPE");
+        return (sessionType != null && sessionType.equals("wayland") && isVMWare());
+    }
+
 
     private static boolean glxAvailable;
     private static boolean glxVerbose;
 
-    private static native boolean initGLX();
+    private static native boolean initGLX(boolean glxRecommended);
 
     public static boolean isGLXAvailable() {
         return glxAvailable;
@@ -226,12 +241,22 @@ public final class X11GraphicsEnvironment extends SunGraphicsEnvironment {
         int index = getDefaultScreenNum();
         mainScreen = 0 < index && index < numScreens ? index : 0;
 
+        updateWaylandMonitorScaling();
+
         for (int id = 0; id < numScreens; ++id) {
-            devices.put(id, old.containsKey(id) ? old.remove(id) :
-                                                  new X11GraphicsDevice(id));
+            X11GraphicsDevice reused = old.remove(id);
+            X11GraphicsDevice gd = reused != null ? reused : new X11GraphicsDevice(id);
+            devices.put(id, gd);
+            if (LogDisplay.ENABLED) {
+                LogDisplay log = reused != null ? LogDisplay.CHANGED : LogDisplay.ADDED;
+                log.log(id, gd.getBounds(), gd.getScaleFactor());
+            }
         }
         // if a device was not reused it should be invalidated
         for (X11GraphicsDevice gd : old.values()) {
+            if (LogDisplay.ENABLED) {
+                LogDisplay.REMOVED.log(gd.getScreen(), gd.getBounds(), gd.getScaleFactor());
+            }
             oldDevices.add(new WeakReference<>(gd));
         }
         // Need to notify old devices, in case the user hold the reference to it
@@ -246,6 +271,32 @@ public final class X11GraphicsEnvironment extends SunGraphicsEnvironment {
                 it.remove();
             }
         }
+    }
+
+    public Point scaleUp(X11GraphicsDevice defaultDevice, int x, int y) {
+        Point p = defaultDevice == null ? null : defaultDevice.scaleUpChecked(x, y);
+        if (p != null) {
+            return p;
+        }
+        for (X11GraphicsDevice d : devices.values()) {
+            if (d != defaultDevice && (p = d.scaleUpChecked(x, y)) != null) {
+                return p;
+            }
+        }
+        return defaultDevice == null ? null : defaultDevice.scaleUp(x, y);
+    }
+
+    public Point scaleDown(X11GraphicsDevice defaultDevice, int x, int y) {
+        Point p = defaultDevice == null ? null : defaultDevice.scaleDownChecked(x, y);
+        if (p != null) {
+            return p;
+        }
+        for (X11GraphicsDevice d : devices.values()) {
+            if (d != defaultDevice && (p = d.scaleDownChecked(x, y)) != null) {
+                return p;
+            }
+        }
+        return defaultDevice == null ? null : defaultDevice.scaleDown(x, y);
     }
 
     @Override
@@ -358,11 +409,23 @@ public final class X11GraphicsEnvironment extends SunGraphicsEnvironment {
         return pRunningXinerama();
     }
 
+    private static native void updateWaylandMonitorScaling();
+
     /**
      * From the DisplayChangedListener interface; devices do not need
      * to react to this event.
      */
     @Override
     public void paletteChanged() {
+    }
+
+    public String[][] getHiDPIInfo() {
+        X11GraphicsDevice device = null;
+        synchronized (this) {
+            if (devices.containsKey(0)) {
+                device = devices.get(0);
+            }
+        }
+        return device != null ? device.getDpiInfo() : null;
     }
 }

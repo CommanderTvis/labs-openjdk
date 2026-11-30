@@ -45,6 +45,12 @@ final class CCursorManager extends LWCursorManager {
         return theInstance;
     }
 
+    private static void resetCurrentCursor() {
+        if (theInstance != null) {
+            theInstance.currentCursor = null;
+        }
+    }
+
     private volatile Cursor currentCursor;
 
     private CCursorManager() { }
@@ -61,6 +67,11 @@ final class CCursorManager extends LWCursorManager {
             return;
         }
         currentCursor = cursor;
+        setCurrentCursor();
+    }
+
+    void setCurrentCursor() {
+        Cursor cursor = currentCursor;
 
         if (cursor == null) {
             nativeSetBuiltInCursor(Cursor.DEFAULT_CURSOR, null);

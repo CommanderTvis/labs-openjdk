@@ -49,14 +49,64 @@ static jmethodID sjm_getAccessibleName = NULL;
     if (axSelectedChild == NULL) {
         return nil;
     }
-    return [CommonComponentAccessibility createWithAccessible:axSelectedChild withEnv:env withView:fView];
+    if (value != nil) {
+        [value release];
+        value = nil;
+    }
+    value = [[CommonComponentAccessibility createWithAccessible:axSelectedChild withEnv:env withView:fView] retain];
+    return value;
+}
+
+- (BOOL)isEditable
+{
+    JNIEnv* env = [ThreadUtilities getJNIEnv];
+    GET_CACCESSIBILITY_CLASS_RETURN(NO);
+    DECLARE_STATIC_METHOD_RETURN(sjm_isComboBoxEditable, sjc_CAccessibility, "isComboBoxEditable", "(Ljavax/accessibility/Accessible;Ljava/awt/Component;)Z", NO);
+
+    BOOL isEditable = (*env)->CallStaticBooleanMethod(env, sjc_CAccessibility, sjm_isComboBoxEditable, fAccessible, fComponent);
+    CHECK_EXCEPTION();
+
+    return isEditable;
 }
 
 // NSAccessibilityElement protocol methods
 
 - (id)accessibilityValue
 {
-    return [[self accessibleSelection] accessibilityLabel];
+    JNIEnv *env = [ThreadUtilities getJNIEnv];
+    BOOL expanded = isExpanded(env, [self axContextWithEnv:env], fComponent);
+    if (expanded) {
+        return nil;
+    }
+
+    [self accessibleSelection];
+
+    return value != nil ? [value accessibilityLabel] : nil;
+}
+
+- (NSArray *)accessibilitySelectedChildren
+{
+    CommonComponentAccessibility *accessibleSelection = [self accessibleSelection];
+    if (accessibleSelection == nil) {
+        return nil;
+    }
+    return [NSArray arrayWithObject:accessibleSelection];
+}
+
+- (NSAccessibilityRole)accessibilityRole
+{
+    return [self isEditable]
+           ? NSAccessibilityComboBoxRole
+           : NSAccessibilityPopUpButtonRole;
+}
+
+- (void)dealloc
+{
+    if (value != nil) {
+        [value release];
+        value = nil;
+    }
+    [super dealloc];
 }
 
 @end

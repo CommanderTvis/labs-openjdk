@@ -86,8 +86,7 @@ public class NativeStrike extends PhysicalStrike {
         return null;
     }
 
-    @Override
-    GeneralPath getGlyphVectorOutline(int[] glyphs, float x, float y) {
+    GlyphRenderData getGlyphRenderData(int glyphCode, float x, float y) {
         return null;
     }
 

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019, 2021, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2019, 2025, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -30,44 +30,66 @@
 
 #include "MTLPaints.h"
 #include "MTLVertexCache.h"
-#include "MTLTexturePool.h"
 #include "MTLTextRenderer.h"
-#include "common.h"
 
 typedef struct _J2DVertex {
     float position[2];
     float txtpos[2];
 } J2DVertex;
 
+typedef struct MaskFillColor sMaskFillColor;
+
 static J2DVertex *vertexCache = NULL;
 static jint vertexCacheIndex = 0;
 
-static MTLPooledTextureHandle * maskCacheTex = NULL;
+static sMaskFillColor *maskColorCache = NULL;
+static jint maskColorCacheIndex = 0;
+
+static MTLPooledTextureHandle *maskCacheTex = nil;
 static jint maskCacheIndex = 0;
-static id<MTLRenderCommandEncoder> encoder = NULL;
+static jint maskCacheLastIndex = MTLVC_MASK_CACHE_MAX_INDEX;
+static id<MTLRenderCommandEncoder> encoder = nil;
 
-#define MTLVC_ADD_VERTEX(TX, TY, DX, DY, DZ) \
-    do { \
+#define MTLVC_ADD_VERTEX(TX, TY, DX, DY)                 \
+    do {                                                 \
         J2DVertex *v = &vertexCache[vertexCacheIndex++]; \
-        v->txtpos[0] = TX; \
-        v->txtpos[1] = TY; \
-        v->position[0]= DX; \
-        v->position[1] = DY; \
+        v->txtpos[0]   = TX;                             \
+        v->txtpos[1]   = TY;                             \
+        v->position[0] = DX;                             \
+        v->position[1] = DY;                             \
     } while (0)
 
+/*
+ *  1 quad = 2 triangles, 6 vertices
+ */
 #define MTLVC_ADD_TRIANGLES(TX1, TY1, TX2, TY2, DX1, DY1, DX2, DY2) \
-    do { \
-        MTLVC_ADD_VERTEX(TX1, TY1, DX1, DY1, 0); \
-        MTLVC_ADD_VERTEX(TX2, TY1, DX2, DY1, 0); \
-        MTLVC_ADD_VERTEX(TX2, TY2, DX2, DY2, 0); \
-        MTLVC_ADD_VERTEX(TX2, TY2, DX2, DY2, 0); \
-        MTLVC_ADD_VERTEX(TX1, TY2, DX1, DY2, 0); \
-        MTLVC_ADD_VERTEX(TX1, TY1, DX1, DY1, 0); \
+    do {                                                            \
+            MTLVC_ADD_VERTEX(TX1, TY1, DX1, DY1);                   \
+            MTLVC_ADD_VERTEX(TX2, TY1, DX2, DY1);                   \
+            MTLVC_ADD_VERTEX(TX2, TY2, DX2, DY2);                   \
+            MTLVC_ADD_VERTEX(TX2, TY2, DX2, DY2);                   \
+            MTLVC_ADD_VERTEX(TX1, TY2, DX1, DY2);                   \
+            MTLVC_ADD_VERTEX(TX1, TY1, DX1, DY1);                   \
     } while (0)
 
-// Next define should exactly match to the amount
-// of MTLVC_ADD_VERTEX in MTLVC_ADD_TRIANGLES
-#define VERTS_FOR_A_QUAD 6
+#define RGBA_COMP   4
+
+#define MTLVC_COPY_COLOR(DST, COL) \
+    memcpy(DST, COL, RGBA_COMP);
+
+#define MTLVC_ADD_QUAD_COLOR(COL)                                    \
+    do {                                                             \
+        sMaskFillColor *uf = &maskColorCache[maskColorCacheIndex++]; \
+        MTLVC_COPY_COLOR(uf->color, COL);                            \
+    } while (0)
+
+#define RGBA_TO_U4(c)                       \
+{                                           \
+    (unsigned char) (((c) >> 16) & 0xFF),   \
+    (unsigned char) (((c) >> 8) & 0xFF),    \
+    (unsigned char) ((c) & 0xFF),           \
+    (unsigned char) (((c) >> 24) & 0xFF)    \
+}
 
 jboolean
 MTLVertexCache_InitVertexCache()
@@ -76,12 +98,41 @@ MTLVertexCache_InitVertexCache()
 
     if (vertexCache == NULL) {
         J2dTraceLn(J2D_TRACE_INFO, "MTLVertexCache_InitVertexCache : vertexCache == NULL");
-        vertexCache = (J2DVertex *)malloc(MTLVC_MAX_INDEX * sizeof(J2DVertex));
+
+        size_t len = sizeof(J2DVertex);
+
+        if (len != MTLVC_SIZE_J2DVertex) {
+            J2dRlsTraceLn(J2D_TRACE_ERROR, "MTLVertexCache_InitVertexCache : sizeof(J2DVertex) = %lu != %d bytes !",
+                          len, MTLVC_SIZE_J2DVertex);
+            return JNI_FALSE;
+        }
+
+        len *= MTLVC_MAX_INDEX;
+
+        if (len > MTLVC_MAX_VERTEX_SIZE)  {
+            J2dRlsTraceLn(J2D_TRACE_ERROR, "MTLVertexCache_InitVertexCache : J2DVertex buffer size = %lu > %d bytes !",
+                          len, MTLVC_MAX_VERTEX_SIZE);
+            return JNI_FALSE;
+        }
+        vertexCache = (J2DVertex *)malloc(len);
         if (vertexCache == NULL) {
             return JNI_FALSE;
         }
     }
+    if (maskColorCache == NULL) {
+        J2dTraceLn(J2D_TRACE_INFO, "MTLVertexCache_InitVertexCache : maskColorCache == NULL");
+        size_t len = MTLVC_MAX_QUAD * sizeof(sMaskFillColor);
 
+        if (len > MTLVC_MAX_VERTEX_SIZE)  {
+            J2dRlsTraceLn(J2D_TRACE_ERROR, "MTLVertexCache_InitVertexCache : MaskFillColor buffer size = %lu > %d bytes !",
+                          len, MTLVC_MAX_VERTEX_SIZE);
+            return JNI_FALSE;
+        }
+        maskColorCache = (sMaskFillColor *)malloc(len);
+        if (maskColorCache == NULL) {
+            return JNI_FALSE;
+        }
+    }
     return JNI_TRUE;
 }
 
@@ -91,17 +142,29 @@ MTLVertexCache_FlushVertexCache(MTLContext *mtlc)
     J2dTraceLn(J2D_TRACE_INFO, "MTLVertexCache_FlushVertexCache");
 
     if (vertexCacheIndex > 0) {
-        [encoder setVertexBytes: vertexCache length:vertexCacheIndex * sizeof(J2DVertex)
-                                                atIndex:MeshVertexBuffer];
+        [encoder setVertexBytes:vertexCache
+                         length:vertexCacheIndex * MTLVC_SIZE_J2DVertex
+                        atIndex:MeshVertexBuffer];
 
-        [encoder setFragmentTexture:maskCacheTex.texture atIndex: 0];
-        J2dTraceLn1(J2D_TRACE_INFO,
-            "MTLVertexCache_FlushVertexCache : encode %d characters", (vertexCacheIndex / 6));
+        if (maskColorCacheIndex > 0) {
+            [encoder setVertexBytes:maskColorCache
+                             length:maskColorCacheIndex * sizeof(sMaskFillColor)
+                            atIndex:MaskColorBuffer];
+        }
+        [encoder setFragmentTexture:maskCacheTex.texture atIndex:0];
+
+        J2dTraceLn(J2D_TRACE_INFO,
+                   "MTLVertexCache_FlushVertexCache : encode %d tiles", (vertexCacheIndex / VERTS_FOR_A_QUAD));
+
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:vertexCacheIndex];
-    }
-    vertexCacheIndex = 0;
-    maskCacheIndex = 0;
 
+        vertexCacheIndex = 0;
+        maskColorCacheIndex = 0;
+        maskCacheIndex = 0;
+        maskCacheLastIndex = MTLVC_MASK_CACHE_MAX_INDEX;
+    }
+
+    // register texture to be released once encoder is completed:
     if (maskCacheTex != nil) {
         [[mtlc getCommandBufferWrapper] registerPooledTexture:maskCacheTex];
         [maskCacheTex release];
@@ -110,32 +173,73 @@ MTLVertexCache_FlushVertexCache(MTLContext *mtlc)
 }
 
 void
-MTLVertexCache_FlushGlyphVertexCache()
+MTLVertexCache_FlushGlyphVertexCache(MTLContext *mtlc)
 {
     J2dTraceLn(J2D_TRACE_INFO, "MTLVertexCache_FlushGlyphVertexCache");
 
-    if (vertexCacheIndex > 0) {
-        [encoder setVertexBytes: vertexCache length:vertexCacheIndex * sizeof(J2DVertex)
-                                                atIndex:MeshVertexBuffer];
-        id<MTLTexture> glyphCacheTex = MTLTR_GetGlyphCacheTexture();
-        [encoder setFragmentTexture:glyphCacheTex atIndex: 0];
-        J2dTraceLn1(J2D_TRACE_INFO,
-            "MTLVertexCache_FlushGlyphVertexCache : encode %d characters", (vertexCacheIndex / 6));
-        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:vertexCacheIndex];
+    if (vertexCacheIndex > 0 && mtlc.glyphCacheAA.cacheInfo != NULL) {
+        id<MTLRenderCommandEncoder> gcEncoder = mtlc.glyphCacheAA.cacheInfo->encoder;
+        [gcEncoder setVertexBytes:vertexCache
+                           length:vertexCacheIndex * MTLVC_SIZE_J2DVertex
+                          atIndex:MeshVertexBuffer];
+
+        id<MTLTexture> glyphCacheTex = mtlc.glyphCacheAA.cacheInfo->texture;
+        [gcEncoder setFragmentTexture:glyphCacheTex atIndex: 0];
+
+        J2dTraceLn(J2D_TRACE_INFO,
+                   "MTLVertexCache_FlushGlyphVertexCache : encode %d characters", (vertexCacheIndex / VERTS_FOR_A_QUAD));
+
+        [gcEncoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:vertexCacheIndex];
     }
     vertexCacheIndex = 0;
 }
 
 void MTLVertexCache_FreeVertexCache()
 {
-    free(vertexCache);
-    vertexCache = NULL;
+    if (vertexCache != NULL) {
+        free(vertexCache);
+        vertexCache = NULL;
+    }
+    if (maskColorCache != NULL) {
+        free(maskColorCache);
+        maskColorCache = NULL;
+    }
 }
 
-static jboolean
-MTLVertexCache_InitMaskCache(MTLContext *mtlc) {
+static void MTLVertexCache_InitFullTile()
+{
+    if (maskCacheLastIndex == MTLVC_MASK_CACHE_MAX_INDEX) {
+        // init special fully opaque tile in the upper-right corner of
+        // the mask cache texture(only 1x1 pixel used)
+        static char tile[1];
+        static char* pTile = NULL;
+        if (!pTile) {
+            tile[0] = (char)0xFF;
+            pTile = tile;
+        }
+
+        jint texx = MTLVC_MASK_CACHE_TILE_WIDTH * (MTLVC_MASK_CACHE_WIDTH_IN_TILES - 1);
+        jint texy = MTLVC_MASK_CACHE_TILE_HEIGHT * (MTLVC_MASK_CACHE_HEIGHT_IN_TILES - 1);
+
+        MTLRegion region = {
+                {texx,  texy,   0},
+                {1, 1, 1}
+        };
+
+        [maskCacheTex.texture replaceRegion:region
+                                mipmapLevel:0
+                                  withBytes:tile
+                                bytesPerRow:1];
+
+        maskCacheLastIndex = MTLVC_MASK_CACHE_MAX_INDEX_RESERVED;
+    }
+}
+
+static jboolean MTLVertexCache_InitMaskCache(MTLContext *mtlc)
+{
     J2dTraceLn(J2D_TRACE_INFO, "MTLVertexCache_InitMaskCache");
-    if (maskCacheTex == NULL) {
+
+    if (maskCacheTex == nil) {
         maskCacheTex = [mtlc.texturePool getTexture:MTLVC_MASK_CACHE_WIDTH_IN_TEXELS
                                              height:MTLVC_MASK_CACHE_HEIGHT_IN_TEXELS
                                              format:MTLPixelFormatA8Unorm];
@@ -145,30 +249,6 @@ MTLVertexCache_InitMaskCache(MTLContext *mtlc) {
             return JNI_FALSE;
         }
     }
-    // init special fully opaque tile in the upper-right corner of
-    // the mask cache texture
-
-    char tile[MTLVC_MASK_CACHE_TILE_SIZE];
-    memset(tile, 0xff, MTLVC_MASK_CACHE_TILE_SIZE);
-
-    jint texx = MTLVC_MASK_CACHE_TILE_WIDTH * (MTLVC_MASK_CACHE_WIDTH_IN_TILES - 1);
-
-    jint texy = MTLVC_MASK_CACHE_TILE_HEIGHT * (MTLVC_MASK_CACHE_HEIGHT_IN_TILES - 1);
-
-    NSUInteger bytesPerRow = 1 * MTLVC_MASK_CACHE_TILE_WIDTH;
-
-    MTLRegion region = {
-            {texx,  texy,   0},
-            {MTLVC_MASK_CACHE_TILE_WIDTH, MTLVC_MASK_CACHE_TILE_HEIGHT, 1}
-    };
-
-
-    // do we really need this??
-    [maskCacheTex.texture replaceRegion:region
-                    mipmapLevel:0
-                      withBytes:tile
-                    bytesPerRow:bytesPerRow];
-
     return JNI_TRUE;
 }
 
@@ -177,36 +257,38 @@ MTLVertexCache_EnableMaskCache(MTLContext *mtlc, BMTLSDOps *dstOps)
 {
     J2dTraceLn(J2D_TRACE_INFO, "MTLVertexCache_EnableMaskCache");
 
-    if (!MTLVertexCache_InitVertexCache()) {
-        return;
+    if ([mtlc useMaskColor]
+        && ![mtlc.paint isKindOfClass:[MTLColorPaint class]]) {
+        // Reset useMaskColor flag for advanced paints:
+        [mtlc setUseMaskColor: JNI_FALSE];
     }
-
-    if (maskCacheTex == NULL) {
+    if (vertexCache == NULL) {
+        if (!MTLVertexCache_InitVertexCache()) {
+            return;
+        }
+    }
+    if (maskCacheTex == nil) {
         if (!MTLVertexCache_InitMaskCache(mtlc)) {
             return;
         }
     }
-    MTLVertexCache_CreateSamplingEncoder(mtlc, dstOps);
+    MTLVertexCache_CreateSamplingEncoder(mtlc, dstOps, NO);
 }
 
 void
 MTLVertexCache_DisableMaskCache(MTLContext *mtlc)
 {
-    // TODO : Once we enable check_previous_op
-    // we will start using DisableMaskCache until then
-    // we are force flushing vertexcache.
     J2dTraceLn(J2D_TRACE_INFO, "MTLVertexCache_DisableMaskCache");
     MTLVertexCache_FlushVertexCache(mtlc);
-    maskCacheIndex = 0;
-    free(vertexCache);
-    vertexCache = NULL;
+    MTLVertexCache_FreeVertexCache();
 }
 
 void
-MTLVertexCache_CreateSamplingEncoder(MTLContext *mtlc, BMTLSDOps *dstOps) {
+MTLVertexCache_CreateSamplingEncoder(MTLContext *mtlc, BMTLSDOps *dstOps, bool gmc) {
     J2dTraceLn(J2D_TRACE_INFO, "MTLVertexCache_CreateSamplingEncoder");
     encoder = [mtlc.encoderManager getTextEncoder:dstOps
-                                         isSrcOpaque:NO];
+                                      isSrcOpaque:NO
+                                  gammaCorrection:gmc];
 }
 
 void
@@ -220,30 +302,36 @@ MTLVertexCache_AddMaskQuad(MTLContext *mtlc,
     jfloat tx1, ty1, tx2, ty2;
     jfloat dx1, dy1, dx2, dy2;
 
-    J2dTraceLn1(J2D_TRACE_INFO, "MTLVertexCache_AddMaskQuad: %d",
-                maskCacheIndex);
+    J2dTraceLn(J2D_TRACE_INFO, "MTLVertexCache_AddMaskQuad: %d",
+               maskCacheIndex);
 
     // MTLVC_ADD_TRIANGLES at the end of this function
     // will place VERTS_FOR_A_QUAD vertexes to the vertex cache
     // check free space and flush if needed.
-    if ((maskCacheIndex >= MTLVC_MASK_CACHE_MAX_INDEX) ||
+    if ((maskCacheIndex >= maskCacheLastIndex) ||
          ((vertexCacheIndex + VERTS_FOR_A_QUAD) >= MTLVC_MAX_INDEX))
     {
-        J2dTraceLn2(J2D_TRACE_INFO, "maskCacheIndex = %d, vertexCacheIndex = %d", maskCacheIndex, vertexCacheIndex);
+        J2dTraceLn(J2D_TRACE_INFO, "maskCacheIndex = %d, vertexCacheIndex = %d",
+                   maskCacheIndex, vertexCacheIndex);
         MTLVertexCache_FlushVertexCache(mtlc);
+
+        // Initialize texture & encoder again
+        // as MTLVertexCache_FlushVertexCache cleared texture
         MTLVertexCache_EnableMaskCache(mtlc, dstOps);
-        maskCacheIndex = 0;
     }
+
+    static jint nextFullDx = -1;
+    static jint nextFullDy = -1;
+    bool mergeTile = NO;
 
     if (mask != NULL) {
         jint texx = MTLVC_MASK_CACHE_TILE_WIDTH *
                     (maskCacheIndex % MTLVC_MASK_CACHE_WIDTH_IN_TILES);
         jint texy = MTLVC_MASK_CACHE_TILE_HEIGHT *
                     (maskCacheIndex / MTLVC_MASK_CACHE_WIDTH_IN_TILES);
-        J2dTraceLn5(J2D_TRACE_INFO, "texx = %d texy = %d width = %d height = %d maskscan = %d", texx, texy, width,
-                    height, maskscan);
-        NSUInteger bytesPerRow = 1 * width;
-        NSUInteger slice = bytesPerRow * srcy + srcx;
+        J2dTraceLn(J2D_TRACE_INFO, "texx = %d texy = %d width = %d height = %d maskscan = %d", texx, texy, width,
+                   height, maskscan);
+        NSUInteger bytesPerRow = width;
         MTLRegion region = {
                 {texx,  texy,   0},
                 {width, height, 1}
@@ -260,20 +348,20 @@ MTLVertexCache_AddMaskQuad(MTLContext *mtlc,
         // adds extra blitting logic.
         // TODO : Research more and try removing memcpy logic.
         if (maskscan <= width) {
-            int height_offset = bytesPerRow * srcy;
+            NSUInteger height_offset = bytesPerRow * srcy;
             [maskCacheTex.texture replaceRegion:region
                             mipmapLevel:0
                               withBytes:mask + height_offset
                             bytesPerRow:bytesPerRow];
         } else {
             int dst_offset, src_offset;
-            int size = 1 * width * height;
+            int size = width * height;
             char tile[size];
             dst_offset = 0;
             for (int i = srcy; i < srcy + height; i++) {
-                J2dTraceLn2(J2D_TRACE_INFO, "srcx = %d srcy = %d", srcx, srcy);
+                J2dTraceLn(J2D_TRACE_INFO, "srcx = %d srcy = %d", srcx, srcy);
                 src_offset = maskscan * i + srcx;
-                J2dTraceLn2(J2D_TRACE_INFO, "src_offset = %d dst_offset = %d", src_offset, dst_offset);
+                J2dTraceLn(J2D_TRACE_INFO, "src_offset = %d dst_offset = %d", src_offset, dst_offset);
                 memcpy(tile + dst_offset, mask + src_offset, width);
                 dst_offset = dst_offset + width;
             }
@@ -285,25 +373,86 @@ MTLVertexCache_AddMaskQuad(MTLContext *mtlc,
 
         tx1 = ((jfloat) texx) / MTLVC_MASK_CACHE_WIDTH_IN_TEXELS;
         ty1 = ((jfloat) texy) / MTLVC_MASK_CACHE_HEIGHT_IN_TEXELS;
-    } else {
-        tx1 = ((jfloat)MTLVC_MASK_CACHE_SPECIAL_TILE_X) /
-              MTLVC_MASK_CACHE_WIDTH_IN_TEXELS;
-        ty1 = ((jfloat)MTLVC_MASK_CACHE_SPECIAL_TILE_Y) /
-              MTLVC_MASK_CACHE_HEIGHT_IN_TEXELS;
-    }
-    maskCacheIndex++;
 
-    tx2 = tx1 + (((jfloat)width) / MTLVC_MASK_CACHE_WIDTH_IN_TEXELS);
-    ty2 = ty1 + (((jfloat)height) / MTLVC_MASK_CACHE_HEIGHT_IN_TEXELS);
+        tx2 = tx1 + (((jfloat)width) / MTLVC_MASK_CACHE_WIDTH_IN_TEXELS);
+        ty2 = ty1 + (((jfloat)height) / MTLVC_MASK_CACHE_HEIGHT_IN_TEXELS);
+
+        // count added masks:
+        maskCacheIndex++;
+
+        // reset next Full-tile coords:
+        nextFullDx = -1;
+    } else {
+        if (maskCacheLastIndex == MTLVC_MASK_CACHE_MAX_INDEX) {
+            MTLVertexCache_InitFullTile();
+        }
+        // const: texture coords of full tile:
+        tx1 = (((jfloat)MTLVC_MASK_CACHE_SPECIAL_TILE_X) /
+              MTLVC_MASK_CACHE_WIDTH_IN_TEXELS);
+        ty1 = (((jfloat)MTLVC_MASK_CACHE_SPECIAL_TILE_Y) /
+              MTLVC_MASK_CACHE_HEIGHT_IN_TEXELS);
+
+        // const: use only 1x1 pixel:
+        tx2 = tx1;
+        ty2 = ty1;
+
+        if ((dstx == nextFullDx) && (dsty == nextFullDy)
+            && (vertexCacheIndex > 0))
+        {
+            mergeTile = YES;
+        }
+
+        // store next Full-tile coords:
+        nextFullDx = dstx + width;
+        nextFullDy = dsty;
+    }
 
     dx1 = (jfloat)dstx;
     dy1 = (jfloat)dsty;
-    dx2 = dx1 + width;
-    dy2 = dy1 + height;
+    dx2 = dx1 + (jfloat)width;
+    dy2 = dy1 + (jfloat)height;
 
-    J2dTraceLn8(J2D_TRACE_INFO, "tx1 = %f ty1 = %f tx2 = %f ty2 = %f dx1 = %f dy1 = %f dx2 = %f dy2 = %f", tx1, ty1, tx2, ty2, dx1, dy1, dx2, dy2);
-    MTLVC_ADD_TRIANGLES(tx1, ty1, tx2, ty2,
-                        dx1, dy1, dx2, dy2);
+    if ([mtlc useMaskColor]) {
+        // ColorPaint class is already checked in MTLVertexCache_EnableMaskCache:
+        MTLColorPaint* cPaint = (MTLColorPaint *) mtlc.paint;
+        jint color = cPaint.color;
+
+        static jint lastColor = 0;
+        static unsigned char last_uColor[RGBA_COMP] = {0, 0, 0, 0};
+
+        if (color != lastColor) {
+            lastColor = color;
+            unsigned char uColor[RGBA_COMP] = RGBA_TO_U4(color);
+            MTLVC_COPY_COLOR(last_uColor, uColor);
+            // color changed, cannot merge tile:
+            mergeTile = NO;
+        }
+        if (!mergeTile) {
+            // add only 1 color per quad:
+            MTLVC_ADD_QUAD_COLOR(last_uColor);
+        }
+    }
+
+    if (mergeTile) {
+        // Color, Gradient & Texture paints support tile-merging:
+        // Fix dx2 coordinate in previous triangles:
+        const jint prevIndex = vertexCacheIndex - VERTS_FOR_A_QUAD; // already tested > 0
+        // skip vertex 1 (dx1, dy1)
+        // fix  vertex 2 (dx2, dy1)
+        J2DVertex *v = &vertexCache[prevIndex + 1];
+        v->position[0] = dx2;
+        // fix  vertex 3 (dx2, dy2)
+        v = &vertexCache[prevIndex + 2];
+        v->position[0] = dx2;
+        // fix  vertex 4 (dx2, dy2)
+        v = &vertexCache[prevIndex + 3];
+        v->position[0] = dx2;
+        // skip vertex 5 (dx1, dy2)
+        // skip vertex 6 (dx1, dy1)
+    } else {
+        J2dTraceLn(J2D_TRACE_INFO, "tx1 = %f ty1 = %f tx2 = %f ty2 = %f dx1 = %f dy1 = %f dx2 = %f dy2 = %f", tx1, ty1, tx2, ty2, dx1, dy1, dx2, dy2);
+        MTLVC_ADD_TRIANGLES(tx1, ty1, tx2, ty2, dx1, dy1, dx2, dy2);
+    }
 }
 
 void
@@ -317,10 +466,9 @@ MTLVertexCache_AddGlyphQuad(MTLContext *mtlc,
     // so need to check space for VERTS_FOR_A_QUAD elements
     if ((vertexCacheIndex + VERTS_FOR_A_QUAD) >= MTLVC_MAX_INDEX)
     {
-        J2dTraceLn2(J2D_TRACE_INFO, "maskCacheIndex = %d, vertexCacheIndex = %d", maskCacheIndex, vertexCacheIndex);
-        MTLVertexCache_FlushGlyphVertexCache();
+        J2dTraceLn(J2D_TRACE_INFO, "maskCacheIndex = %d, vertexCacheIndex = %d", maskCacheIndex, vertexCacheIndex);
+        MTLVertexCache_FlushGlyphVertexCache(mtlc);
     }
 
-    MTLVC_ADD_TRIANGLES(tx1, ty1, tx2, ty2,
-                        dx1, dy1, dx2, dy2);
+    MTLVC_ADD_TRIANGLES(tx1, ty1, tx2, ty2, dx1, dy1, dx2, dy2);
 }

@@ -40,6 +40,7 @@ import sun.java2d.SunGraphicsEnvironment;
 
 import com.sun.java.swing.SwingUtilities3;
 import java.awt.geom.AffineTransform;
+
 import sun.java2d.SunGraphics2D;
 import sun.java2d.pipe.Region;
 import sun.swing.SwingAccessor;
@@ -744,28 +745,38 @@ public class RepaintManager
     }
 
     private void updateWindows(Map<Component,Rectangle> dirtyComponents) {
-        Toolkit toolkit = Toolkit.getDefaultToolkit();
-        if (!(toolkit instanceof SunToolkit &&
-              ((SunToolkit)toolkit).needUpdateWindow()))
-        {
-            return;
-        }
+        dirtyComponents.keySet().stream()
+                    .map(c -> c instanceof Window w ? w : SwingUtilities.getWindowAncestor(c))
+                    .filter(Objects::nonNull)
+                    .distinct()
+                    .forEach(w -> AWTAccessor.getWindowAccessor()
+                            .incrementCounter(w, "swing.RepaintManager.updateWindows"));
 
-        Set<Window> windows = new HashSet<Window>();
-        Set<Component> dirtyComps = dirtyComponents.keySet();
-        for (Component dirty : dirtyComps) {
-            Window window = dirty instanceof Window ?
-                (Window)dirty :
-                SwingUtilities.getWindowAncestor(dirty);
-            if (window != null &&
-                !window.isOpaque())
-            {
-                windows.add(window);
+        if (Toolkit.getDefaultToolkit() instanceof SunToolkit sunToolkit &&
+            sunToolkit.needUpdateWindow()) {
+            Set<Window> windows = new HashSet<Window>();
+            Set<Component> dirtyComps = dirtyComponents.keySet();
+            for (Component dirty : dirtyComps) {
+                Window window = dirty instanceof Window ?
+                        (Window) dirty :
+                        SwingUtilities.getWindowAncestor(dirty);
+                if (window != null &&
+                    (!window.isOpaque() || sunToolkit.needUpdateWindowAfterPaint()))
+                {
+                    windows.add(window);
+                }
             }
-        }
 
-        for (Window window : windows) {
-            AWTAccessor.getWindowAccessor().updateWindow(window);
+            for (Window window : windows) {
+                AWTAccessor.getWindowAccessor().updateWindow(window);
+                AWTAccessor.getWindowAccessor().incrementCounter(window, "swing.RepaintManager.updateWindows");
+            }
+        } else {
+            dirtyComponents.keySet().stream()
+                    .map(c -> c instanceof Window w ? w : SwingUtilities.getWindowAncestor(c))
+                    .filter(Objects::nonNull)
+                    .forEach(w -> AWTAccessor.getWindowAccessor()
+                            .incrementCounter(w, "swing.RepaintManager.updateWindows"));
         }
     }
 
@@ -1167,8 +1178,15 @@ public class RepaintManager
                     GraphicsConfiguration gc = gd.getDefaultConfiguration();
                     virtualBounds = virtualBounds.union(gc.getBounds());
                 }
-                doubleBufferMaxSize = new Dimension(virtualBounds.width,
-                                                    virtualBounds.height);
+                doubleBufferMaxSize =
+                        // Sometimes underlying desktop environment reports
+                        // incorrect gc bounds (w=0,h=0). Replace them with
+                        // maximum values (as we do for headless mode)
+                    new Dimension(
+                            virtualBounds.width == 0 ?
+                                    Integer.MAX_VALUE : virtualBounds.width,
+                            virtualBounds.height == 0 ?
+                                    Integer.MAX_VALUE : virtualBounds.height);
             } catch (HeadlessException e) {
                 doubleBufferMaxSize = new Dimension(Integer.MAX_VALUE, Integer.MAX_VALUE);
             }
@@ -1280,6 +1298,13 @@ public class RepaintManager
                                 x, y, w, h)) {
             g.setClip(x, y, w, h);
             paintingComponent.paintToOffscreen(g, x, y, w, h, x + w, y + h);
+        }
+
+        if (Toolkit.getDefaultToolkit() instanceof SunToolkit tk) {
+            final Window window = SwingUtilities.getWindowAncestor(paintingComponent);
+            if (window != null && tk.needUpdateWindowAfterPaint()) {
+                AWTAccessor.getWindowAccessor().updateWindow(window);
+            }
         }
     }
 
@@ -1567,7 +1592,8 @@ public class RepaintManager
          */
         protected void paintDoubleBuffered(JComponent c, Image image,
                 Graphics g, int clipX, int clipY,
-                int clipW, int clipH) {
+                int clipW, int clipH)
+        {
             if (image instanceof VolatileImage && isPixelsCopying(c, g)) {
                 paintDoubleBufferedFPScales(c, image, g, clipX, clipY, clipW, clipH);
             } else {

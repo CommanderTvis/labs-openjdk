@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019, 2026, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2019, 2025, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -36,7 +36,10 @@
 #include "MTLRenderQueue.h"
 #include "MTLRenderer.h"
 #include "MTLTextRenderer.h"
+#include "MTLUtils.h"
 #import "ThreadUtilities.h"
+
+#define TRACE_OP    0
 
 /**
  * References to the "current" context and destination surface.
@@ -45,20 +48,65 @@ static MTLContext *mtlc = NULL;
 static BMTLSDOps *dstOps = NULL;
 jint mtlPreviousOp = MTL_OP_INIT;
 
-
+extern BOOL isDisplaySyncEnabled();
 extern void MTLGC_DestroyMTLGraphicsConfig(jlong pConfigInfo);
 
-/**
- * Triggers the display link for the current destination surface.
+static const char* mtlOpCodeToStr(uint opcode);
+static const char* mtlOpToStr(uint op);
+
+/*
+ * Derived from JNI_COCOA_ENTER(env):
+ * Create a pool and initiate a try block to catch any exception
  */
-static void MTLSD_Flush() {
-    if (dstOps != NULL) {
-        MTLSDOps *dstMTLOps = (MTLSDOps *)dstOps->privOps;
-        MTLLayer *layer = (MTLLayer*)dstMTLOps->layer;
-        if (layer != NULL) {
-            [layer startDisplayLink];
+#define RENDER_LOOP_ENTER(env)                                          \
+    BOOL sync = NO;                                                     \
+    jint opcode = -1;                                                   \
+    const NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];   \
+    @try
+
+/*
+ * Derived from JNI_COCOA_EXIT(env):
+ * Don't allow NSExceptions to escape to Java.
+ * If there is a Java exception that has been thrown that should escape.
+ * And ensure we drain the auto-release pool.
+ */
+#define RENDER_LOOP_EXIT(env, className)                                                \
+    @catch (NSException *e) {                                                           \
+        lwc_plog(env, "%s_flushBuffer: Failed opcode=%s op=%s dstType=%s ctx=%p",       \
+            className, mtlOpCodeToStr(opcode), mtlOpToStr(mtlPreviousOp),               \
+            mtlDstTypeToStr(DST_TYPE(dstOps)), mtlc);                                   \
+        char* str = [NSString stringWithFormat:@"%@", [e description]].UTF8String;  \
+        lwc_plog(env, "%s_flushBuffer Exception: %s", className, str);                  \
+        str = [NSString stringWithFormat:@"%@", [e callStackSymbols]].UTF8String;       \
+        lwc_plog(env, "%s_flushBuffer callstack: %s", className, str);                  \
+        /* Finally (JetBrains Runtime only) report this message to JVM crash log: */    \
+        JNU_LOG_EVENT(env, "%s_flushBuffer: Failed opcode=%s op=%s dstType=%s ctx=%p",  \
+            className, mtlOpCodeToStr(opcode), mtlOpToStr(mtlPreviousOp),               \
+            mtlDstTypeToStr(DST_TYPE(dstOps)), mtlc);                                   \
+        /* report fatal failure to make a crash report: */                              \
+        JNU_Fatal(env, __FILE__, __LINE__, "flushBuffer failed");                       \
+    }                                                                                   \
+    @finally {                                                                          \
+        /* flush GPU state before draining pool: */                                     \
+        MTLRenderQueue_reset(mtlc, sync);                                               \
+        [pool drain];                                                                   \
+    }
+
+void MTLRenderQueue_reset(MTLContext* context, BOOL sync)
+{
+    // Ensure flushing encoder before draining the NSAutoreleasePool:
+    if (context != NULL) {
+        if (mtlPreviousOp == MTL_OP_MASK_OP) {
+            MTLVertexCache_DisableMaskCache(context);
+        }
+
+        if (isDisplaySyncEnabled()) {
+            [context commitCommandBuffer:NO display:YES];
+        } else {
+            [context commitCommandBuffer:sync display:YES];
         }
     }
+    RESET_PREVIOUS_OP();
 }
 
 void MTLRenderQueue_CheckPreviousOp(jint op) {
@@ -69,8 +117,9 @@ void MTLRenderQueue_CheckPreviousOp(jint op) {
     }
 
     if (op == MTL_OP_SET_COLOR) {
-        if (mtlPreviousOp != MTL_OP_MASK_OP) {
-            return; // SET_COLOR should not cause endEncoder
+        // MTL_OP_MASK_OP: switching from advanced paints to SET_COLOR must cause endEncoder:
+        if ((mtlPreviousOp != MTL_OP_MASK_OP) || (mtlc == NULL) || [mtlc useMaskColor]) {
+            return;
         }
     } else if (op == MTL_OP_MASK_OP) {
         MTLVertexCache_EnableMaskCache(mtlc, dstOps);
@@ -78,8 +127,11 @@ void MTLRenderQueue_CheckPreviousOp(jint op) {
         return;
     }
 
-    J2dTraceLn1(J2D_TRACE_VERBOSE,
-                "MTLRenderQueue_CheckPreviousOp: new op=%d", op);
+    J2dTraceLn(J2D_TRACE_VERBOSE,
+               "MTLRenderQueue_CheckPreviousOp: new op=%d", op);
+
+    if (TRACE_OP) J2dRlsTraceLn(J2D_TRACE_INFO, "MTLRenderQueue_CheckPreviousOp: op=%s\tnew op=%s",
+                          mtlOpToStr(mtlPreviousOp), mtlOpToStr(op));
 
     switch (mtlPreviousOp) {
         case MTL_OP_INIT :
@@ -87,6 +139,8 @@ void MTLRenderQueue_CheckPreviousOp(jint op) {
             return;
         case MTL_OP_MASK_OP :
             MTLVertexCache_DisableMaskCache(mtlc);
+            break;
+        default:
             break;
     }
 
@@ -96,15 +150,8 @@ void MTLRenderQueue_CheckPreviousOp(jint op) {
         if (op == MTL_OP_RESET_PAINT || op == MTL_OP_SYNC || op == MTL_OP_SHAPE_CLIP_SPANS ||
             mtlPreviousOp == MTL_OP_MASK_OP)
         {
-            MTLCommandBufferWrapper *cbwrapper = [mtlc pullCommandBufferWrapper];
-            id <MTLCommandBuffer> commandbuf = [cbwrapper getCommandBuffer];
-            [commandbuf addCompletedHandler:^(id <MTLCommandBuffer> commandbuf) {
-                [cbwrapper release];
-            }];
-            [commandbuf commit];
-            if (op == MTL_OP_SYNC || op == MTL_OP_SHAPE_CLIP_SPANS) {
-                [commandbuf waitUntilCompleted];
-            }
+            [mtlc commitCommandBuffer:(op == MTL_OP_SYNC || op == MTL_OP_SHAPE_CLIP_SPANS)
+                              display:NO];
         }
     }
     mtlPreviousOp = op;
@@ -116,9 +163,8 @@ Java_sun_java2d_metal_MTLRenderQueue_flushBuffer
      jlong buf, jint limit)
 {
     unsigned char *b, *end;
-
-    J2dTraceLn1(J2D_TRACE_INFO,
-                "MTLRenderQueue_flushBuffer: limit=%d", limit);
+    J2dTraceLn(J2D_TRACE_INFO,
+               "MTLRenderQueue_flushBuffer: limit=%d", limit);
 
     b = (unsigned char *)jlong_to_ptr(buf);
     if (b == NULL) {
@@ -128,23 +174,27 @@ Java_sun_java2d_metal_MTLRenderQueue_flushBuffer
     }
 
     end = b + limit;
-    @autoreleasepool {
-        while (b < end) {
-            jint opcode = NEXT_INT(b);
 
-            J2dTraceLn2(J2D_TRACE_VERBOSE,
+    // Handle any NSException thrown:
+    RENDER_LOOP_ENTER(env)
+    {
+        while (b < end) {
+            opcode = NEXT_INT(b);
+
+            J2dTraceLn(J2D_TRACE_VERBOSE,
                     "MTLRenderQueue_flushBuffer: opcode=%d, rem=%d",
                     opcode, (end-b));
+            if (TRACE_OP) J2dRlsTraceLn(J2D_TRACE_VERBOSE, "MTLRenderQueue_flushBuffer: opcode=%s", mtlOpCodeToStr(opcode));
 
             switch (opcode) {
 
                 // draw ops
                 case sun_java2d_pipe_BufferedOpCodes_DRAW_LINE:
                 {
-                    CHECK_PREVIOUS_OP(MTL_OP_OTHER);
+                    CHECK_RENDER_OP(MTL_OP_OTHER, dstOps, sync);
 
                     if ([mtlc useXORComposite]) {
-                        commitEncodedCommands();
+                        [mtlc commitCommandBuffer:YES display:NO];
                         J2dTraceLn(J2D_TRACE_VERBOSE,
                                    "DRAW_LINE in XOR mode - Force commit earlier draw calls before DRAW_LINE.");
                     }
@@ -157,10 +207,10 @@ Java_sun_java2d_metal_MTLRenderQueue_flushBuffer
                 }
                 case sun_java2d_pipe_BufferedOpCodes_DRAW_RECT:
                 {
-                    CHECK_PREVIOUS_OP(MTL_OP_OTHER);
+                    CHECK_RENDER_OP(MTL_OP_OTHER, dstOps, sync);
 
                     if ([mtlc useXORComposite]) {
-                        commitEncodedCommands();
+                        [mtlc commitCommandBuffer:YES display:NO];
                         J2dTraceLn(J2D_TRACE_VERBOSE,
                                    "DRAW_RECT in XOR mode - Force commit earlier draw calls before DRAW_RECT.");
                     }
@@ -173,10 +223,10 @@ Java_sun_java2d_metal_MTLRenderQueue_flushBuffer
                 }
                 case sun_java2d_pipe_BufferedOpCodes_DRAW_POLY:
                 {
-                    CHECK_PREVIOUS_OP(MTL_OP_OTHER);
+                    CHECK_RENDER_OP(MTL_OP_OTHER, dstOps, sync);
 
                     if ([mtlc useXORComposite]) {
-                        commitEncodedCommands();
+                        [mtlc commitCommandBuffer:YES display:NO];
                         J2dTraceLn(J2D_TRACE_VERBOSE,
                                    "DRAW_POLY in XOR mode - Force commit earlier draw calls before DRAW_POLY.");
 
@@ -194,10 +244,10 @@ Java_sun_java2d_metal_MTLRenderQueue_flushBuffer
                 }
                 case sun_java2d_pipe_BufferedOpCodes_DRAW_PIXEL:
                 {
-                    CHECK_PREVIOUS_OP(MTL_OP_OTHER);
+                    CHECK_RENDER_OP(MTL_OP_OTHER, dstOps, sync);
 
                     if ([mtlc useXORComposite]) {
-                        commitEncodedCommands();
+                        [mtlc commitCommandBuffer:YES display:NO];
                         J2dTraceLn(J2D_TRACE_VERBOSE,
                                    "DRAW_PIXEL in XOR mode - Force commit earlier draw calls before DRAW_PIXEL.");
                     }
@@ -210,10 +260,10 @@ Java_sun_java2d_metal_MTLRenderQueue_flushBuffer
                 }
                 case sun_java2d_pipe_BufferedOpCodes_DRAW_SCANLINES:
                 {
-                    CHECK_PREVIOUS_OP(MTL_OP_OTHER);
+                    CHECK_RENDER_OP(MTL_OP_OTHER, dstOps, sync);
 
                     if ([mtlc useXORComposite]) {
-                        commitEncodedCommands();
+                        [mtlc commitCommandBuffer:YES display:NO];
                         J2dTraceLn(J2D_TRACE_VERBOSE,
                                    "DRAW_SCANLINES in XOR mode - Force commit earlier draw calls before "
                                    "DRAW_SCANLINES.");
@@ -227,10 +277,10 @@ Java_sun_java2d_metal_MTLRenderQueue_flushBuffer
                 }
                 case sun_java2d_pipe_BufferedOpCodes_DRAW_PARALLELOGRAM:
                 {
-                    CHECK_PREVIOUS_OP(MTL_OP_OTHER);
+                    CHECK_RENDER_OP(MTL_OP_OTHER, dstOps, sync);
 
                     if ([mtlc useXORComposite]) {
-                        commitEncodedCommands();
+                        [mtlc commitCommandBuffer:YES display:NO];
                         J2dTraceLn(J2D_TRACE_VERBOSE,
                                    "DRAW_PARALLELOGRAM in XOR mode - Force commit earlier draw calls before "
                                    "DRAW_PARALLELOGRAM.");
@@ -254,7 +304,8 @@ Java_sun_java2d_metal_MTLRenderQueue_flushBuffer
                 }
                 case sun_java2d_pipe_BufferedOpCodes_DRAW_AAPARALLELOGRAM:
                 {
-                    CHECK_PREVIOUS_OP(MTL_OP_OTHER);
+                    CHECK_RENDER_OP(MTL_OP_OTHER, dstOps, sync);
+
                     jfloat x11 = NEXT_FLOAT(b);
                     jfloat y11 = NEXT_FLOAT(b);
                     jfloat dx21 = NEXT_FLOAT(b);
@@ -275,10 +326,10 @@ Java_sun_java2d_metal_MTLRenderQueue_flushBuffer
                 // fill ops
                 case sun_java2d_pipe_BufferedOpCodes_FILL_RECT:
                 {
-                    CHECK_PREVIOUS_OP(MTL_OP_OTHER);
+                    CHECK_RENDER_OP(MTL_OP_OTHER, dstOps, sync);
 
                     if ([mtlc useXORComposite]) {
-                        commitEncodedCommands();
+                        [mtlc commitCommandBuffer:YES display:NO];
                         J2dTraceLn(J2D_TRACE_VERBOSE,
                                    "FILL_RECT in XOR mode - Force commit earlier draw calls before FILL_RECT.");
                     }
@@ -292,10 +343,10 @@ Java_sun_java2d_metal_MTLRenderQueue_flushBuffer
                 }
                 case sun_java2d_pipe_BufferedOpCodes_FILL_SPANS:
                 {
-                    CHECK_PREVIOUS_OP(MTL_OP_OTHER);
+                    CHECK_RENDER_OP(MTL_OP_OTHER, dstOps, sync);
 
                     if ([mtlc useXORComposite]) {
-                        commitEncodedCommands();
+                        [mtlc commitCommandBuffer:YES display:NO];
                         J2dTraceLn(J2D_TRACE_VERBOSE,
                                    "FILL_SPANS in XOR mode - Force commit earlier draw calls before FILL_SPANS.");
                     }
@@ -307,10 +358,10 @@ Java_sun_java2d_metal_MTLRenderQueue_flushBuffer
                 }
                 case sun_java2d_pipe_BufferedOpCodes_FILL_PARALLELOGRAM:
                 {
-                    CHECK_PREVIOUS_OP(MTL_OP_OTHER);
+                    CHECK_RENDER_OP(MTL_OP_OTHER, dstOps, sync);
 
                     if ([mtlc useXORComposite]) {
-                        commitEncodedCommands();
+                        [mtlc commitCommandBuffer:YES display:NO];
                         J2dTraceLn(J2D_TRACE_VERBOSE,
                                    "FILL_PARALLELOGRAM in XOR mode - Force commit earlier draw calls before "
                                    "FILL_PARALLELOGRAM.");
@@ -330,7 +381,7 @@ Java_sun_java2d_metal_MTLRenderQueue_flushBuffer
                 }
                 case sun_java2d_pipe_BufferedOpCodes_FILL_AAPARALLELOGRAM:
                 {
-                    CHECK_PREVIOUS_OP(MTL_OP_OTHER);
+                    CHECK_RENDER_OP(MTL_OP_OTHER, dstOps, sync);
                     jfloat x11 = NEXT_FLOAT(b);
                     jfloat y11 = NEXT_FLOAT(b);
                     jfloat dx21 = NEXT_FLOAT(b);
@@ -347,10 +398,10 @@ Java_sun_java2d_metal_MTLRenderQueue_flushBuffer
                 // text-related ops
                 case sun_java2d_pipe_BufferedOpCodes_DRAW_GLYPH_LIST:
                 {
-                    CHECK_PREVIOUS_OP(MTL_OP_OTHER);
+                    CHECK_RENDER_OP(MTL_OP_OTHER, dstOps, sync);
 
                     if ([mtlc useXORComposite]) {
-                        commitEncodedCommands();
+                        [mtlc commitCommandBuffer:YES display:NO];
                         J2dTraceLn(J2D_TRACE_VERBOSE,
                                    "DRAW_GLYPH_LIST in XOR mode - Force commit earlier draw calls before "
                                    "DRAW_GLYPH_LIST.");
@@ -390,7 +441,7 @@ Java_sun_java2d_metal_MTLRenderQueue_flushBuffer
                 // copy-related ops
                 case sun_java2d_pipe_BufferedOpCodes_COPY_AREA:
                 {
-                    CHECK_PREVIOUS_OP(MTL_OP_OTHER);
+                    CHECK_RENDER_OP(MTL_OP_OTHER, dstOps, sync);
                     jint x  = NEXT_INT(b);
                     jint y  = NEXT_INT(b);
                     jint w  = NEXT_INT(b);
@@ -422,6 +473,10 @@ Java_sun_java2d_metal_MTLRenderQueue_flushBuffer
                                                         OFFSET_XFORM);
                     jboolean isoblit  = EXTRACT_BOOLEAN(packedParams,
                                                         OFFSET_ISOBLIT);
+
+                    BMTLSDOps *dst = (BMTLSDOps *)jlong_to_ptr(pDst);
+                    CHECK_RENDER_DEST(dst, sync);
+
                     if (isoblit) {
                         MTLBlitLoops_IsoBlit(env, mtlc, pSrc, pDst,
                                              xform, hint, texture,
@@ -465,7 +520,7 @@ Java_sun_java2d_metal_MTLRenderQueue_flushBuffer
                     unsigned char *pMask = (masklen > 0) ? b : NULL;
                     if (mtlc == nil)
                         return;
-                    CHECK_PREVIOUS_OP(MTL_OP_MASK_OP);
+                    CHECK_RENDER_OP(MTL_OP_MASK_OP, dstOps, sync);
                     MTLMaskFill_MaskFill(mtlc, dstOps, x, y, w, h,
                                          maskoff, maskscan, masklen, pMask);
                     SKIP_BYTES(b, masklen);
@@ -473,7 +528,7 @@ Java_sun_java2d_metal_MTLRenderQueue_flushBuffer
                 }
                 case sun_java2d_pipe_BufferedOpCodes_MASK_BLIT:
                 {
-                    CHECK_PREVIOUS_OP(MTL_OP_OTHER);
+                    CHECK_RENDER_OP(MTL_OP_OTHER, dstOps, sync);
                     jint dstx     = NEXT_INT(b);
                     jint dsty     = NEXT_INT(b);
                     jint width    = NEXT_INT(b);
@@ -581,14 +636,14 @@ Java_sun_java2d_metal_MTLRenderQueue_flushBuffer
                     jlong pDst = NEXT_LONG(b);
 
                     if (mtlc != NULL) {
-                        [mtlc.encoderManager endEncoder];
-                        MTLCommandBufferWrapper * cbwrapper = [mtlc pullCommandBufferWrapper];
-                        id<MTLCommandBuffer> commandbuf = [cbwrapper getCommandBuffer];
-                        [commandbuf addCompletedHandler:^(id <MTLCommandBuffer> commandbuf) {
-                            [cbwrapper release];
-                        }];
-                        [commandbuf commit];
-                        MTLSD_Flush();
+                        [mtlc.glyphCacheAA free];
+                        [mtlc.glyphCacheLCD free];
+                        if (isDisplaySyncEnabled() && IS_OUTPUT_DEST(dstOps)) {
+                            [mtlc commitCommandBuffer:YES display:YES];
+                            sync = NO;
+                        } else {
+                            [mtlc commitCommandBuffer:NO display:NO];
+                        }
                     }
                     mtlc = [MTLContext setSurfacesEnv:env src:pSrc dst:pDst];
                     dstOps = (BMTLSDOps *)jlong_to_ptr(pDst);
@@ -601,27 +656,18 @@ Java_sun_java2d_metal_MTLRenderQueue_flushBuffer
                     MTLGraphicsConfigInfo *mtlInfo =
                             (MTLGraphicsConfigInfo *)jlong_to_ptr(pConfigInfo);
 
-                    if (mtlInfo == NULL) {
-
-                    } else {
-                        MTLContext *newMtlc = mtlInfo->context;
-                        if (newMtlc == NULL) {
-
-                        } else {
-                            if (mtlc != NULL) {
-                                [mtlc.encoderManager endEncoder];
-                                MTLCommandBufferWrapper * cbwrapper = [mtlc pullCommandBufferWrapper];
-                                id<MTLCommandBuffer> commandbuf = [cbwrapper getCommandBuffer];
-                                [commandbuf addCompletedHandler:^(id <MTLCommandBuffer> commandbuf) {
-                                    [cbwrapper release];
-                                }];
-                                [commandbuf commit];
-                                MTLSD_Flush();
-                            }
-                            mtlc = newMtlc;
-                            dstOps = NULL;
-                        }
+                    if (mtlc != NULL) {
+                        [mtlc.glyphCacheAA free];
+                        [mtlc.glyphCacheLCD free];
+                        [mtlc commitCommandBuffer:NO display:NO];
                     }
+
+                    if (mtlInfo != NULL) {
+                        mtlc = mtlInfo->context;
+                    } else {
+                        mtlc = NULL;
+                    }
+                    dstOps = NULL;
                     break;
                 }
                 case sun_java2d_pipe_BufferedOpCodes_FLUSH_SURFACE:
@@ -630,8 +676,13 @@ Java_sun_java2d_metal_MTLRenderQueue_flushBuffer
                     jlong pData = NEXT_LONG(b);
                     BMTLSDOps *mtlsdo = (BMTLSDOps *)jlong_to_ptr(pData);
                     if (mtlsdo != NULL) {
-                        CONTINUE_IF_NULL(mtlc);
-                        MTLTR_FreeGlyphCaches();
+                        if (mtlc != NULL) {
+                            [mtlc.glyphCacheAA free];
+                            [mtlc.glyphCacheLCD free];
+                            [mtlc commitCommandBuffer:YES display:NO];
+                            mtlc = NULL;
+                        }
+                        dstOps = NULL;
                         MTLSD_Delete(env, mtlsdo);
                     }
                     break;
@@ -642,7 +693,13 @@ Java_sun_java2d_metal_MTLRenderQueue_flushBuffer
                     jlong pData = NEXT_LONG(b);
                     BMTLSDOps *mtlsdo = (BMTLSDOps *)jlong_to_ptr(pData);
                     if (mtlsdo != NULL) {
-                        CONTINUE_IF_NULL(mtlc);
+                        if (mtlc != NULL) {
+                            [mtlc.glyphCacheAA free];
+                            [mtlc.glyphCacheLCD free];
+                            [mtlc commitCommandBuffer:YES display:NO];
+                            mtlc = NULL;
+                        }
+                        dstOps = NULL;
                         MTLSD_Delete(env, mtlsdo);
                         if (mtlsdo->privOps != NULL) {
                             free(mtlsdo->privOps);
@@ -655,21 +712,32 @@ Java_sun_java2d_metal_MTLRenderQueue_flushBuffer
                     CHECK_PREVIOUS_OP(MTL_OP_OTHER);
                     jlong pConfigInfo = NEXT_LONG(b);
                     CONTINUE_IF_NULL(mtlc);
-
-                    if (mtlc != NULL) {
-                        [mtlc.encoderManager endEncoder];
-                    }
-
+                    [mtlc.glyphCacheAA free];
+                    [mtlc.glyphCacheLCD free];
+                    [mtlc commitCommandBuffer:YES display:NO];
                     MTLGC_DestroyMTLGraphicsConfig(pConfigInfo);
-
                     mtlc = NULL;
-                 //   dstOps = NULL;
+                    break;
+                }
+
+                case sun_java2d_pipe_BufferedOpCodes_FLUSH_BUFFER:
+                {
+                    CHECK_PREVIOUS_OP(MTL_OP_OTHER);
+                    jlong pLayerPtr = NEXT_LONG(b);
+                    MTLLayer* layer = (MTLLayer*)pLayerPtr;
+                    if (layer != nil) {
+                        [layer flushBuffer];
+                    } else {
+                        J2dRlsTraceLn(J2D_TRACE_ERROR,
+                                      "MTLRenderQueue_flushBuffer(FLUSH_BUFFER): MTLLayer is nil");
+                    }
                     break;
                 }
 
                 case sun_java2d_pipe_BufferedOpCodes_SYNC:
                 {
                     CHECK_PREVIOUS_OP(MTL_OP_SYNC);
+                    sync = YES;
                     break;
                 }
 
@@ -869,27 +937,14 @@ Java_sun_java2d_metal_MTLRenderQueue_flushBuffer
                 }
 
                 default:
-                    J2dRlsTraceLn1(J2D_TRACE_ERROR,
-                        "MTLRenderQueue_flushBuffer: invalid opcode=%d", opcode);
+                    J2dRlsTraceLn(J2D_TRACE_ERROR,
+                                  "MTLRenderQueue_flushBuffer: invalid opcode=%d",
+                                  opcode);
                     return;
             }
-        }
-
-        if (mtlc != NULL) {
-            if (mtlPreviousOp == MTL_OP_MASK_OP) {
-                MTLVertexCache_DisableMaskCache(mtlc);
-            }
-            [mtlc.encoderManager endEncoder];
-            MTLCommandBufferWrapper * cbwrapper = [mtlc pullCommandBufferWrapper];
-            id<MTLCommandBuffer> commandbuf = [cbwrapper getCommandBuffer];
-            [commandbuf addCompletedHandler:^(id <MTLCommandBuffer> commandbuf) {
-                [cbwrapper release];
-            }];
-            [commandbuf commit];
-            MTLSD_Flush();
-        }
-        RESET_PREVIOUS_OP();
+        } // while op
     }
+    RENDER_LOOP_EXIT(env, "MTLRenderQueue");
 }
 
 /**
@@ -912,18 +967,106 @@ MTLRenderQueue_GetCurrentDestination()
     return dstOps;
 }
 
-/**
- * commit earlier encoded commands
- * these would be rendered to the back-buffer - which is read in shader while rendering in XOR mode
- */
-void commitEncodedCommands() {
-    [mtlc.encoderManager endEncoder];
+/* debugging helper functions */
+static const char* mtlOpToStr(uint op) {
+#undef CASE_MTL_OP
+#define CASE_MTL_OP(X) \
+    case MTL_OP_##X:   \
+    return #X;
 
-    MTLCommandBufferWrapper *cbwrapper = [mtlc pullCommandBufferWrapper];
-    id <MTLCommandBuffer> commandbuf = [cbwrapper getCommandBuffer];
-    [commandbuf addCompletedHandler:^(id <MTLCommandBuffer> commandbuf) {
-        [cbwrapper release];
-    }];
-    [commandbuf commit];
-    [commandbuf waitUntilCompleted];
+    switch (op) {
+        CASE_MTL_OP(INIT)
+        CASE_MTL_OP(AA)
+        CASE_MTL_OP(SET_COLOR)
+        CASE_MTL_OP(RESET_PAINT)
+        CASE_MTL_OP(SYNC)
+        CASE_MTL_OP(SHAPE_CLIP_SPANS)
+        CASE_MTL_OP(MASK_OP)
+        CASE_MTL_OP(OTHER)
+        default:
+            return "";
+    }
+#undef CASE_MTL_OP
+}
+
+static const char* mtlOpCodeToStr(uint opcode) {
+#undef CASE_BUF_OP
+#define CASE_BUF_OP(X) \
+    case sun_java2d_pipe_BufferedOpCodes_##X:   \
+    return #X;
+
+    switch (opcode) {
+        // draw ops
+        CASE_BUF_OP(DRAW_LINE)
+        CASE_BUF_OP(DRAW_RECT)
+        CASE_BUF_OP(DRAW_POLY)
+        CASE_BUF_OP(DRAW_PIXEL)
+        CASE_BUF_OP(DRAW_SCANLINES)
+        CASE_BUF_OP(DRAW_PARALLELOGRAM)
+        CASE_BUF_OP(DRAW_AAPARALLELOGRAM)
+
+        // fill ops
+        CASE_BUF_OP(FILL_RECT)
+        CASE_BUF_OP(FILL_SPANS)
+        CASE_BUF_OP(FILL_PARALLELOGRAM)
+        CASE_BUF_OP(FILL_AAPARALLELOGRAM)
+
+        // copy-related ops
+        CASE_BUF_OP(COPY_AREA)
+        CASE_BUF_OP(BLIT)
+        CASE_BUF_OP(MASK_FILL)
+        CASE_BUF_OP(MASK_BLIT)
+        CASE_BUF_OP(SURFACE_TO_SW_BLIT)
+
+        // text-related ops
+        CASE_BUF_OP(DRAW_GLYPH_LIST)
+
+        // state-related ops
+        CASE_BUF_OP(SET_RECT_CLIP)
+        CASE_BUF_OP(BEGIN_SHAPE_CLIP)
+        CASE_BUF_OP(SET_SHAPE_CLIP_SPANS)
+        CASE_BUF_OP(END_SHAPE_CLIP)
+        CASE_BUF_OP(RESET_CLIP)
+        CASE_BUF_OP(SET_ALPHA_COMPOSITE)
+        CASE_BUF_OP(SET_XOR_COMPOSITE)
+        CASE_BUF_OP(RESET_COMPOSITE)
+        CASE_BUF_OP(SET_TRANSFORM)
+        CASE_BUF_OP(RESET_TRANSFORM)
+
+        // context-related ops
+        CASE_BUF_OP(SET_SURFACES)
+        CASE_BUF_OP(SET_SCRATCH_SURFACE)
+        CASE_BUF_OP(FLUSH_SURFACE)
+        CASE_BUF_OP(DISPOSE_SURFACE)
+        CASE_BUF_OP(DISPOSE_CONFIG)
+        CASE_BUF_OP(INVALIDATE_CONTEXT)
+        CASE_BUF_OP(SYNC)
+        CASE_BUF_OP(RESTORE_DEVICES)
+
+        CASE_BUF_OP(CONFIGURE_SURFACE)   /* unsupported */
+        CASE_BUF_OP(SWAP_BUFFERS)        /* unsupported */
+        CASE_BUF_OP(FLUSH_BUFFER)
+
+        // special no-op (mainly used for achieving 8-byte alignment)
+        CASE_BUF_OP(NOOP)
+
+        // paint-related ops
+        CASE_BUF_OP(RESET_PAINT)
+        CASE_BUF_OP(SET_COLOR)
+        CASE_BUF_OP(SET_GRADIENT_PAINT)
+        CASE_BUF_OP(SET_LINEAR_GRADIENT_PAINT)
+        CASE_BUF_OP(SET_RADIAL_GRADIENT_PAINT)
+        CASE_BUF_OP(SET_TEXTURE_PAINT)
+
+        // BufferedImageOp-related ops
+        CASE_BUF_OP(ENABLE_CONVOLVE_OP)
+        CASE_BUF_OP(DISABLE_CONVOLVE_OP)
+        CASE_BUF_OP(ENABLE_RESCALE_OP)
+        CASE_BUF_OP(DISABLE_RESCALE_OP)
+        CASE_BUF_OP(ENABLE_LOOKUP_OP)
+        CASE_BUF_OP(DISABLE_LOOKUP_OP)
+        default:
+            return "";
+    }
+#undef CASE_BUF_OP
 }

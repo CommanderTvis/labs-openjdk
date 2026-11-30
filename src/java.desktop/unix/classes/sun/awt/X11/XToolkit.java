@@ -111,6 +111,9 @@ import java.awt.peer.TextFieldPeer;
 import java.awt.peer.TrayIconPeer;
 import java.awt.peer.WindowPeer;
 import java.beans.PropertyChangeListener;
+import java.io.FileNotFoundException;
+import java.io.FileOutputStream;
+import java.io.PrintStream;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -123,6 +126,12 @@ import java.util.SortedMap;
 import java.util.TreeMap;
 import java.util.Vector;
 import java.util.concurrent.TimeUnit;
+import java.util.Deque;
+import java.util.ArrayDeque;
+import java.util.AbstractMap;
+import java.util.StringTokenizer;
+import java.util.Optional;
+import java.util.Set;
 
 import javax.swing.LookAndFeel;
 import javax.swing.UIDefaults;
@@ -145,14 +154,286 @@ import sun.java2d.SunGraphicsEnvironment;
 import sun.print.PrintJob2D;
 import sun.util.logging.PlatformLogger;
 
-import static sun.awt.X11.XlibUtil.scaleDown;
-
 public final class XToolkit extends UNIXToolkit implements Runnable {
     private static final PlatformLogger log = PlatformLogger.getLogger("sun.awt.X11.XToolkit");
     private static final PlatformLogger eventLog = PlatformLogger.getLogger("sun.awt.X11.event.XToolkit");
     private static final PlatformLogger timeoutTaskLog = PlatformLogger.getLogger("sun.awt.X11.timeoutTask.XToolkit");
     private static final PlatformLogger keyEventLog = PlatformLogger.getLogger("sun.awt.X11.kye.XToolkit");
     private static final PlatformLogger backingStoreLog = PlatformLogger.getLogger("sun.awt.X11.backingStore.XToolkit");
+
+    public static final class Tracer {
+        private static int flags;               // what to trace (see TRACE... below)
+        private static String fileName;         // where to trace to (file or stderr if null)
+        private static String pattern;          // limit tracing to method names containing this pattern (ignore case)
+        private static PrintStream outStream;   // stream to trace to
+        private static long threshold = 0;      // minimum time delta to record the event
+        private static boolean verbose = false; // verbose tracing
+
+        private static final int TRACELOG       = 1;
+        private static final int TRACETIMESTAMP = 1 << 1;
+        private static final int TRACESTATS     = 1 << 2;
+
+        private static void showTraceUsage() {
+            System.err.println("usage: -Dsun.awt.x11.trace=" +
+                    "[log[,timestamp]],[stats],[name:<substr pattern>]," +
+                    "[out:<filename>],[td=<threshold>],[help],[verbose]");
+        }
+
+        static {
+            final String trace = System.getProperty("sun.awt.x11.trace");
+            if (trace != null) {
+                int traceFlags = 0;
+                final StringTokenizer st = new StringTokenizer(trace, ",");
+                while (st.hasMoreTokens()) {
+                    final String tok = st.nextToken();
+                    if (tok.equalsIgnoreCase("stats")) {
+                        traceFlags |= TRACESTATS;
+                    } else if (tok.equalsIgnoreCase("log")) {
+                        traceFlags |= TRACELOG;
+                    } else if (tok.equalsIgnoreCase("timestamp")) {
+                        traceFlags |= TRACETIMESTAMP;
+                    } else if (tok.regionMatches(true, 0, "name:", 0, 5)) {
+                        pattern = tok.substring(5).toUpperCase();
+                    } else if (tok.equalsIgnoreCase("verbose")) {
+                        verbose = true;
+                    } else if (tok.regionMatches(true, 0, "out:", 0, 4)) {
+                        fileName = tok.substring(4);
+                    } else if (tok.regionMatches(true, 0, "td=", 0, 3)) {
+                        try {
+                            threshold = Long.max(Long.parseLong(tok.substring(3)), 0);
+                        } catch (NumberFormatException e) {
+                            showTraceUsage();
+                        }
+                    } else {
+                        if (!tok.equalsIgnoreCase("help")) {
+                            System.err.println("unrecognized token: " + tok);
+                        }
+                        showTraceUsage();
+                    }
+                }
+
+                if (verbose) {
+                    System.err.print("XToolkit logging ");
+                    if ((traceFlags & TRACELOG) != 0) {
+                        System.err.println("enabled");
+                        System.err.print("XToolkit timestamps ");
+                        if ((traceFlags & TRACETIMESTAMP) != 0) {
+                            System.err.println("enabled");
+                        } else {
+                            System.err.println("disabled");
+                        }
+                    } else {
+                        System.err.println("[and timestamps] disabled");
+                    }
+                    System.err.print("XToolkit invocation statistics at exit ");
+                    if ((traceFlags & TRACESTATS) != 0) {
+                        System.err.println("enabled");
+                    } else {
+                        System.err.println("disabled");
+                    }
+                    System.err.print("XToolkit trace output to ");
+                    if (fileName == null) {
+                        System.err.println("System.err");
+                    } else {
+                        System.err.println("file '" + fileName + "'");
+                    }
+                    if (pattern != null) {
+                        System.err.println("XToolkit trace limited to " + pattern);
+                    }
+                }
+
+                Tracer.flags = traceFlags;
+            }
+        }
+
+        public static boolean tracingEnabled() {
+            return (flags != 0);
+        }
+
+        private static synchronized PrintStream getTraceOutputFile() {
+            if (outStream == null) {
+                outStream = System.err;
+                if (fileName != null) {
+                    try {
+                        outStream = new PrintStream(new FileOutputStream(fileName), true);
+                    } catch (FileNotFoundException e) {
+                    }
+                }
+            }
+            return outStream;
+        }
+
+        private static long lastTimeMs = System.currentTimeMillis();
+
+        private static synchronized void outputTraceLine(String prefix, String line) {
+            final StringBuilder outStr = new StringBuilder(prefix);
+            outStr.append(' ');
+            if ((flags & TRACETIMESTAMP) != 0) {
+                final long curTimeMs = System.currentTimeMillis();
+                outStr.append(String.format("+ %1$03dms ", curTimeMs - lastTimeMs));
+                lastTimeMs = curTimeMs;
+            }
+            outStr.append(line);
+            getTraceOutputFile().println(outStr);
+        }
+
+        public static void traceRawLine(String line) {
+            getTraceOutputFile().println(line);
+        }
+
+        public static void traceLine(String line) {
+            outputTraceLine("[LOG] ", line);
+        }
+
+        public static void traceError(String msg) {
+            outputTraceLine("[ERR] ", msg);
+        }
+
+        private static boolean isInterestedInMethod(String mname) {
+            return (pattern == null || mname.toUpperCase().contains(pattern));
+        }
+
+        private static final class AwtLockerDescriptor {
+            public long startTimeMs;             // when the locking has occurred
+            public StackWalker.StackFrame frame; // the frame that called awtLock()
+
+            public AwtLockerDescriptor(StackWalker.StackFrame frame, long start) {
+                this.startTimeMs = start;
+                this.frame       = frame;
+            }
+        }
+
+        private static final Deque<AwtLockerDescriptor> awtLockersStack = new ArrayDeque<>();
+
+        private static void pushAwtLockCaller(StackWalker.StackFrame frame, long startTimeMs) {
+            // accessed under AWT lock so no need for additional synchronization
+            awtLockersStack.push(new AwtLockerDescriptor(frame, startTimeMs));
+        }
+
+        private static long popAwtLockCaller(StackWalker.StackFrame frame, long finishTimeMs) {
+            // accessed under AWT lock so no need for additional synchronization
+            try {
+                final AwtLockerDescriptor descr = awtLockersStack.pop();
+                if (descr.frame.getMethodName().compareTo(frame.getMethodName()) != 0) {
+                    // Note: this often happens with XToolkit.waitForEvents()/XToolkit.run().
+                    // traceError("Mismatching awtLock()/awtUnlock(): locked by " + descr.frame + ", unlocked by " + frame);
+                }
+                return finishTimeMs - descr.startTimeMs;
+            } catch(NoSuchElementException e) {
+                traceError("No matching awtLock() for awtUnlock(): " + frame);
+            }
+
+            return -1;
+        }
+
+        private static class AwtLockTracer implements SunToolkit.AwtLockListener {
+            private static final Set<String> awtLockerMethods = Set.of("awtLock", "awtUnlock", "awtTryLock");
+
+            private static StackWalker.StackFrame getLockCallerFrame() {
+                Optional<StackWalker.StackFrame> frame = StackWalker.getInstance().walk(
+                        s -> s.dropWhile(stackFrame -> !awtLockerMethods.contains(stackFrame.getMethodName()))
+                                .dropWhile(stackFrame -> awtLockerMethods.contains( stackFrame.getMethodName()))
+                                .findFirst() );
+
+                return frame.orElse(null);
+            }
+
+            public void afterAwtLocked() {
+                final StackWalker.StackFrame awtLockerFrame = getLockCallerFrame();
+                if (awtLockerFrame != null) {
+                    final String mname = awtLockerFrame.getMethodName();
+                    if (isInterestedInMethod(mname)) {
+                        pushAwtLockCaller(awtLockerFrame, System.currentTimeMillis());
+                    }
+                }
+            }
+
+            public void beforeAwtUnlocked() {
+                final StackWalker.StackFrame awtLockerFrame = getLockCallerFrame();
+                if (awtLockerFrame != null) {
+                    final String mname = awtLockerFrame.getMethodName();
+                    if (isInterestedInMethod(mname)) {
+                        final long timeSpentMs = popAwtLockCaller(awtLockerFrame, System.currentTimeMillis());
+                        if (timeSpentMs >= threshold) {
+                            updateStatistics(awtLockerFrame.toString(), timeSpentMs);
+                            traceLine(String.format("%s held AWT lock for %dms", awtLockerFrame, timeSpentMs));
+                        }
+                    }
+                }
+            }
+        }
+
+        private static final class MethodStats implements Comparable<MethodStats> {
+            public  long minTimeMs;
+            public  long maxTimeMs;
+            public  long count;
+            private long totalTimeMs;
+
+            MethodStats() {
+                this.minTimeMs = Long.MAX_VALUE;
+            }
+
+            public void update(long timeSpentMs) {
+                count++;
+                minTimeMs    = Math.min(minTimeMs, timeSpentMs);
+                maxTimeMs    = Math.max(maxTimeMs, timeSpentMs);
+                totalTimeMs += timeSpentMs;
+            }
+
+            public long averageTimeMs() {
+                return (long)((double)totalTimeMs / count);
+            }
+
+            @Override
+            public int compareTo(MethodStats other) {
+                return Long.compare(other.averageTimeMs(), this.averageTimeMs());
+            }
+
+            @Override
+            public String toString() {
+                return String.format("%dms (%dx[%d-%d]ms)",  averageTimeMs(), count, minTimeMs, maxTimeMs);
+            }
+        }
+
+        private static HashMap<String, MethodStats> methodTimingTable;
+
+        private static synchronized void updateStatistics(String mname, long timeSpentMs) {
+            if ((flags & TRACESTATS) != 0) {
+                if (methodTimingTable == null) {
+                    methodTimingTable = new HashMap<>(1024);
+                    TraceReporter.setShutdownHook();
+                }
+
+                final MethodStats descr = methodTimingTable.computeIfAbsent(mname, k -> new MethodStats());
+                descr.update(timeSpentMs);
+            }
+        }
+
+        private static class TraceReporter implements Runnable {
+            public static void setShutdownHook() {
+                final Tracer.TraceReporter t = new Tracer.TraceReporter();
+                final Thread thread = new Thread(ThreadGroupUtils.getRootThreadGroup(), t,
+                                                 "XToolkit TraceReporter", 0, false);
+                thread.setContextClassLoader(null);
+                Runtime.getRuntime().addShutdownHook(thread);
+            }
+
+            public void run() {
+                traceRawLine("");
+                traceRawLine("AWT Lock usage statistics");
+                traceRawLine("=========================");
+                final ArrayList<AbstractMap.SimpleImmutableEntry<String, MethodStats>> l;
+                synchronized(Tracer.class) { // in order to avoid methodTimingTable modifications during the traversal
+                    l = new ArrayList<>(methodTimingTable.size());
+                    methodTimingTable.forEach((fname, fdescr)
+                            -> l.add(new AbstractMap.SimpleImmutableEntry<>(fname, fdescr)));
+                }
+                l.sort(Map.Entry.comparingByValue());
+                l.forEach(item -> traceRawLine(item.getValue() + " --- " + item.getKey()));
+                traceRawLine("Legend: <avg time> ( <times called> x [ <fastest time> - <slowest time> ] ms) --- <caller of XToolkit.awtUnlock()>");
+            }
+        }
+    }
 
     //There is 400 ms is set by default on Windows and 500 by default on KDE and GNOME.
     //We use the same hardcoded constant.
@@ -180,6 +461,10 @@ public final class XToolkit extends UNIXToolkit implements Runnable {
      */
     private boolean loadedXSettings;
 
+    private int cachedScreenResolution = 72;
+
+    private boolean dirtyDevices = false;
+
     /**
     * XSETTINGS for the default screen.
      * <p>
@@ -198,6 +483,8 @@ public final class XToolkit extends UNIXToolkit implements Runnable {
     private static final long display;
     static int awt_multiclick_time;
 
+    private static String desktopStartupId;
+
     /**
      * Dimensions of default virtual screen in pixels. These values are used to
      * limit the maximum size of the window.
@@ -206,6 +493,8 @@ public final class XToolkit extends UNIXToolkit implements Runnable {
     private static volatile int maxWindowHeightInPixels = -1;
 
     private static XMouseInfoPeer xPeer;
+
+    private static Boolean isXWayland;
 
     static {
         if (GraphicsEnvironment.isHeadless()) {
@@ -306,6 +595,13 @@ public final class XToolkit extends UNIXToolkit implements Runnable {
         }
     }
 
+    private static boolean checkDesktopGeometry = !"false".equals(System.getProperty("watch.desktop.geometry", "true"));
+    // In case we are for some reason being spammed with display reconfiguration events (KDE?),
+    // we can stop reacting to those events. The current threshold is 20 events/sec.
+    private static final long DISABLE_WATCH_DESKTOP_GEOMETRY_TIME = 1000;
+    private static final long DISABLE_WATCH_DESKTOP_GEOMETRY_EVENT_COUNT = 20;
+    private static long lastDesktopGeometrySequenceTimestamp, lastDesktopGeometrySequenceEventCount;
+
     void init() {
         awtLock();
         try {
@@ -314,6 +610,7 @@ public final class XToolkit extends UNIXToolkit implements Runnable {
                 log.finer("X locale modifiers are not supported, using default");
             }
             tryXKB();
+            checkXInput();
 
             arrowCursor = XlibWrapper.XCreateFontCursor(XToolkit.getDisplay(),
                 XCursorFontConstants.XC_arrow);
@@ -324,25 +621,6 @@ public final class XToolkit extends UNIXToolkit implements Runnable {
             System.setProperty(extraButtons, "" + areExtraMouseButtonsEnabled);
             // Detect display mode changes
             XlibWrapper.XSelectInput(XToolkit.getDisplay(), XToolkit.getDefaultRootWindow(), XConstants.StructureNotifyMask);
-            XToolkit.addEventDispatcher(XToolkit.getDefaultRootWindow(), new XEventDispatcher() {
-                @Override
-                public void dispatchEvent(XEvent ev) {
-                    if (ev.get_type() == XConstants.ConfigureNotify) {
-                        awtUnlock();
-                        try {
-                            ((X11GraphicsEnvironment)GraphicsEnvironment.
-                             getLocalGraphicsEnvironment()).rebuildDevices();
-                        } finally {
-                            awtLock();
-                        }
-                    } else {
-                        final XAtom XA_NET_WORKAREA = XAtom.get("_NET_WORKAREA");
-                        final boolean rootWindowWorkareaResized = (ev.get_type() == XConstants.PropertyNotify
-                                && ev.get_xproperty().get_atom() == XA_NET_WORKAREA.getAtom());
-                        if (rootWindowWorkareaResized) resetScreenInsetsCache();
-                    }
-                }
-            });
         } finally {
             awtUnlock();
         }
@@ -376,6 +654,9 @@ public final class XToolkit extends UNIXToolkit implements Runnable {
 
     static native String getEnv(String key);
 
+    static String getDesktopStartupId() {
+        return desktopStartupId;
+    }
 
     static String getAWTAppClassName() {
         return awtAppClassName;
@@ -385,6 +666,10 @@ public final class XToolkit extends UNIXToolkit implements Runnable {
         super();
         if (PerformanceLogger.loggingEnabled()) {
             PerformanceLogger.setTime("XToolkit construction");
+        }
+
+        if (Tracer.tracingEnabled()) {
+            addAwtLockListener(new Tracer.AwtLockTracer());
         }
 
         if (!GraphicsEnvironment.isHeadless()) {
@@ -399,6 +684,9 @@ public final class XToolkit extends UNIXToolkit implements Runnable {
                 mainClassName = "AWT";
             }
             awtAppClassName = getCorrectXIDString(mainClassName);
+
+            // this should be done before 'load_gtk', as the latter clears the environment variable
+            desktopStartupId = getEnv("DESKTOP_STARTUP_ID");
 
             init();
             XWM.init();
@@ -504,13 +792,7 @@ public final class XToolkit extends UNIXToolkit implements Runnable {
             XMotionEvent ev = e.get_xmotion();
             awtLock();
             try {
-                if (lastCursorPos == null) {
-                    lastCursorPos = new Point(win.scaleDown(ev.get_x_root()),
-                                              win.scaleDown(ev.get_y_root()));
-                } else {
-                    lastCursorPos.setLocation(win.scaleDown(ev.get_x_root()),
-                                              win.scaleDown(ev.get_y_root()));
-                }
+                lastCursorPos = win.scaleDown(ev.get_x_root(), ev.get_y_root());
             } finally {
                 awtUnlock();
             }
@@ -527,13 +809,7 @@ public final class XToolkit extends UNIXToolkit implements Runnable {
             XCrossingEvent ev = e.get_xcrossing();
             awtLock();
             try {
-                if (lastCursorPos == null) {
-                    lastCursorPos = new Point(win.scaleDown(ev.get_x_root()),
-                                              win.scaleDown(ev.get_y_root()));
-                } else {
-                    lastCursorPos.setLocation(win.scaleDown(ev.get_x_root()),
-                                              win.scaleDown(ev.get_y_root()));
-                }
+                lastCursorPos = win.scaleDown(ev.get_x_root(), ev.get_y_root());
             } finally {
                 awtUnlock();
             }
@@ -569,6 +845,41 @@ public final class XToolkit extends UNIXToolkit implements Runnable {
 
     private void dispatchEvent(XEvent ev) {
         final XAnyEvent xany = ev.get_xany();
+
+        if (xany.get_window() == getDefaultRootWindow()) {
+            if (ev.get_type() == XConstants.ConfigureNotify) {
+                dirtyDevices = true;
+            } else if (checkDesktopGeometry && ev.get_type() == XConstants.PropertyNotify &&
+                       ev.get_xproperty().get_atom() == XWM.XA_NET_DESKTOP_GEOMETRY.getAtom()) { // possible DPI change
+                dirtyDevices = true;
+                // Count the number of such events and disable geometry check if we are getting spammed.
+                long time = System.currentTimeMillis();
+                if (time <= lastDesktopGeometrySequenceTimestamp + DISABLE_WATCH_DESKTOP_GEOMETRY_TIME) {
+                    lastDesktopGeometrySequenceEventCount++;
+                    if (lastDesktopGeometrySequenceEventCount >= DISABLE_WATCH_DESKTOP_GEOMETRY_EVENT_COUNT) {
+                        checkDesktopGeometry = false;
+                        System.err.println("XToolkit: too many _NET_DESKTOP_GEOMETRY events, disabling watch.desktop.geometry");
+                    }
+                } else {
+                    lastDesktopGeometrySequenceTimestamp = time;
+                    lastDesktopGeometrySequenceEventCount = 1;
+                }
+            } else {
+                final XAtom XA_NET_WORKAREA = XAtom.get("_NET_WORKAREA");
+                final boolean rootWindowWorkareaResized = (ev.get_type() == XConstants.PropertyNotify
+                        && ev.get_xproperty().get_atom() == XA_NET_WORKAREA.getAtom());
+                if (rootWindowWorkareaResized) resetScreenInsetsCache();
+            }
+        } else if (dirtyDevices) {
+            awtUnlock();
+            try {
+                ((X11GraphicsEnvironment)GraphicsEnvironment.
+                        getLocalGraphicsEnvironment()).rebuildDevices();
+                dirtyDevices = false;
+            } finally {
+                awtLock();
+            }
+        }
 
         XBaseWindow baseWindow = windowToXWindow(xany.get_window());
         if (baseWindow != null && (ev.get_type() == XConstants.MotionNotify
@@ -664,6 +975,14 @@ public final class XToolkit extends UNIXToolkit implements Runnable {
                     processXkbChanges(ev);
                 }
 
+                if (ev.get_type() == XConstants.KeyPress) {
+                    doesCurrentlyDispatchedKeyPressContainThePreeditTextOfLastXResetIC =
+                        mayXResetICReturnThePreeditTextViaNextKeyPressEvent &&
+                        isKeyPressSyntetic(ev.get_xkey());
+
+                    mayXResetICReturnThePreeditTextViaNextKeyPressEvent = false;
+                }
+
                 if (XDropTargetEventProcessor.processEvent(ev) ||
                     XDragSourceContextPeer.processEvent(ev)) {
                     continue;
@@ -685,19 +1004,45 @@ public final class XToolkit extends UNIXToolkit implements Runnable {
                         }
                     }
                 }
-                if (keyEventLog.isLoggable(PlatformLogger.Level.FINE) && (
-                        ev.get_type() == XConstants.KeyPress
-                                || ev.get_type() == XConstants.KeyRelease)) {
+
+                final boolean isKeyEvent = ( (ev.get_type() == XConstants.KeyPress) ||
+                                             (ev.get_type() == XConstants.KeyRelease) );
+
+                final long keyEventSerial = isKeyEvent ? ev.get_xkey().get_serial() : -1;
+
+                if (keyEventLog.isLoggable(PlatformLogger.Level.FINE) && isKeyEvent) {
                     keyEventLog.fine("before XFilterEvent:" + ev);
                 }
                 if (XlibWrapper.XFilterEvent(ev.getPData(), w)) {
+                    if (isKeyEvent) {
+                        if (keyEventLog.isLoggable(PlatformLogger.Level.FINE)) {
+                            keyEventLog.fine(
+                                "Setting lastFilteredKeyEventSerial=={0} to {1}",
+                                lastFilteredKeyEventSerial, keyEventSerial
+                            );
+                        }
+                        lastFilteredKeyEventSerial = keyEventSerial;
+
+                        XInputMethod.delayAllXICDestroyUntilAFurtherNotice();
+                        XInputMethod.onXKeyEventFiltering(true);
+                    }
                     continue;
                 }
-                if (keyEventLog.isLoggable(PlatformLogger.Level.FINE) && (
-                        ev.get_type() == XConstants.KeyPress
-                                || ev.get_type() == XConstants.KeyRelease)) {
+                if (keyEventLog.isLoggable(PlatformLogger.Level.FINE) && isKeyEvent) {
                     keyEventLog.fine(
                             "after XFilterEvent:" + ev); // IS THIS CORRECT?
+                }
+
+                if (isKeyEvent) {
+                    XInputMethod.onXKeyEventFiltering(false);
+                    if (keyEventSerial == lastFilteredKeyEventSerial) {
+                        // JBR-6456: Sudden keyboard death on Linux using iBus.
+                        // If more than 1 key events are being processed by iBus
+                        //   (i.e. more than one in a row calls of XFilterEvent(...) with instances of XKeyEvent have
+                        //    returned true),
+                        //   we have to postpone destroying until the very last one is completely processed)
+                        XInputMethod.delayedXICDestroyShouldBeDone();
+                    }
                 }
 
                 dispatchEvent(ev);
@@ -705,10 +1050,77 @@ public final class XToolkit extends UNIXToolkit implements Runnable {
                 XBaseWindow.ungrabInput();
                 processException(thr);
             } finally {
+                doesCurrentlyDispatchedKeyPressContainThePreeditTextOfLastXResetIC = false;
+                // free event data if XGetEventData was called
+                XlibWrapper.XFreeEventData(getDisplay(), ev.pData);
                 awtUnlock();
             }
         }
     }
+
+
+    // ================================================================================================================
+    // JBR-3112 Linux: Last character issue with Korean.
+    // XmbResetIC/XwcResetIC are called (by sun.awt.X11InputMethodBase#endComposition) when
+    //   the keyboard focus goes to another Java component.
+    // By the X11 specification, these functions must return the current preedit text. However, some
+    //   input methods (e.g., iBus and fcitx4) don't return the preedit text, but instead send it later
+    //   (asynchronously) via a combination of a synthetic KeyPress event + XmbLookupString applied to it.
+    // Not only does this behavior breaks the X11 specification,
+    //   but it also causes the preedit text to wrongly go to the newly focused Java component rather than
+    //   its intended target, the previously focused component for which the preedit text was originally composed.
+    // Thus, in order to prevent the "outdated" preedit text from going to the newly focused component, let's
+    //   at least discard it at all.
+    // *How* it's done: the toolkit gets notified whenever XmbResetIC/XwcResetIC gets called and then
+    //   discards the preedit text returned from XmbLookupString/XwcLookupString, applied to the next
+    //   KeyPress event being dispatched.
+    // ================================================================================================================
+
+    private volatile boolean mayXResetICReturnThePreeditTextViaNextKeyPressEvent = false;
+    private boolean doesCurrentlyDispatchedKeyPressContainThePreeditTextOfLastXResetIC = false;
+
+    /**
+     * Notifies the toolkit that XmbResetIC/XwcResetIC has recently returned null
+     *   (likely meaning that the preedit text will be sent later via a synthetic KeyPress event,
+     *    although the focus may have already moved to another component)
+     */
+    public void xResetICMayReturnThePreeditTextViaNextKeyPressEvent() {
+        mayXResetICReturnThePreeditTextViaNextKeyPressEvent = true;
+    }
+
+    /**
+     * @return true if the composed text returned from XmbLookupString/XwcLookupString
+     *              (see function awt_x11inputmethod_lookupString in awt_InputMethod.c), applied to the currently
+     *              dispatched KeyEvent, must be discarded (instead of being dispatched to the focused component) ;
+     *         false otherwise
+     * @see XWindow#handleKeyPress(XKeyEvent)
+     */
+    public boolean doesCurrentlyDispatchedKeyPressContainThePreeditTextOfLastXResetIC() {
+        assert isToolkitThread();
+        return doesCurrentlyDispatchedKeyPressContainThePreeditTextOfLastXResetIC;
+    }
+
+    private static boolean isKeyPressSyntetic(XKeyEvent ev) {
+        assert (ev.get_type() == XConstants.KeyPress);
+
+        return ( (ev.get_root()      == 0) &&
+                 (ev.get_subwindow() == 0) &&
+                 (ev.get_time()      == 0) &&
+                 (ev.get_x()         == 0) &&
+                 (ev.get_y()         == 0) &&
+                 (ev.get_x_root()    == 0) &&
+                 (ev.get_y_root()    == 0) &&
+                 (ev.get_state()     == 0) );
+    }
+
+
+    // JBR-6456: Sudden keyboard death on Linux using iBus.
+    // The field holds the value of sun.awt.X11.XKeyEvent#get_serial of the last key event, which
+    //   XFilterEvent(...) returned True for.
+    // See the usages of the variable for more info.
+    // See sun.awt.X11.XInputMethod#disposeXIC for the detailed explanation of the whole fix.
+    private long lastFilteredKeyEventSerial = -1;
+
 
     /**
      * Listener installed to detect display changes.
@@ -765,7 +1177,7 @@ public final class XToolkit extends UNIXToolkit implements Runnable {
         return maxWindowHeightInPixels;
     }
 
-    private static Rectangle getWorkArea(long root, int scale)
+    private static Rectangle getWorkArea(long root)
     {
         XAtom XA_NET_WORKAREA = XAtom.get("_NET_WORKAREA");
 
@@ -781,10 +1193,7 @@ public final class XToolkit extends UNIXToolkit implements Runnable {
                 int rootWidth = (int)Native.getLong(native_ptr, 2);
                 int rootHeight = (int)Native.getLong(native_ptr, 3);
 
-                return new Rectangle(scaleDown(rootX, scale),
-                                     scaleDown(rootY, scale),
-                                     scaleDown(rootWidth, scale),
-                                     scaleDown(rootHeight, scale));
+                return new Rectangle(rootX, rootY, rootWidth, rootHeight);
             }
         }
         finally
@@ -800,12 +1209,8 @@ public final class XToolkit extends UNIXToolkit implements Runnable {
      * insets are calculated using _NET_WORKAREA property of the root window.
      * <p>
      * Note that _NET_WORKAREA is a rectangular area and it does not work
-     * well in the Xinerama mode.
-     * <p>
-     * We will trust the part of this rectangular area only if it starts at the
-     * requested graphics configuration. Below is an example when the
-     * _NET_WORKAREA intersects with the requested graphics configuration but
-     * produces wrong result.
+     * well in the Xinerama mode, so we assume that only 0th screen has insets.
+     * Below is an example when _NET_WORKAREA produces wrong result.
      *
      *         //<-x1,y1///////
      *         //            // ////////////////
@@ -823,20 +1228,32 @@ public final class XToolkit extends UNIXToolkit implements Runnable {
         if (np == null || !(gd instanceof X11GraphicsDevice) || !np.active()) {
             return super.getScreenInsets(gc);
         }
+        final GraphicsDevice[] devices = ((X11GraphicsEnvironment)GraphicsEnvironment.
+                getLocalGraphicsEnvironment()).getScreenDevices();
+        if (localEnv.runningXinerama() && devices.length > 1) {
+            return new Insets(0, 0, 0, 0);
+        }
+        X11GraphicsDevice x11gd = (X11GraphicsDevice) gd;
+        int screenNum = x11gd.getScreen();
+        Rectangle screen = gc.getBounds();
 
         XToolkit.awtLock();
         try {
-            X11GraphicsDevice x11gd = (X11GraphicsDevice) gd;
-            long root = XlibUtil.getRootWindow(x11gd.getScreen());
-            Rectangle workArea = getWorkArea(root, x11gd.getScaleFactor());
-            Rectangle screen = gc.getBounds();
-            if (workArea != null && screen.contains(workArea.getLocation())) {
+            Rectangle workArea = getWorkArea(XlibUtil.getRootWindow(screenNum));
+            if (workArea != null) {
+                Point p = x11gd.scaleDown(workArea.x, workArea.y);
+                workArea.x = p.x;
+                workArea.y = p.y;
+                workArea.width = x11gd.scaleDown(workArea.width);
+                workArea.height = x11gd.scaleDown(workArea.height);
                 workArea = workArea.intersection(screen);
-                int top = workArea.y - screen.y;
-                int left = workArea.x - screen.x;
-                int bottom = screen.height - workArea.height - top;
-                int right = screen.width - workArea.width - left;
-                return new Insets(top, left, bottom, right);
+                if (!workArea.isEmpty()) {
+                    int top = workArea.y;
+                    int left = workArea.x;
+                    int bottom = screen.height - workArea.height - top;
+                    int right = screen.width - workArea.width - left;
+                    return new Insets(top, left, bottom, right);
+                }
             }
             // Note that it is better to return zeros than inadequate values
             return new Insets(0, 0, 0, 0);
@@ -1307,15 +1724,18 @@ public final class XToolkit extends UNIXToolkit implements Runnable {
     @Override
     public int getScreenResolution() {
         long display = getDisplay();
-        awtLock();
-        try {
-            return (int) ((XlibWrapper.DisplayWidth(display,
-                XlibWrapper.DefaultScreen(display)) * 25.4) /
-                    XlibWrapper.DisplayWidthMM(display,
-                XlibWrapper.DefaultScreen(display)));
-        } finally {
-            awtUnlock();
+        if (awtTryLock()) {
+            try {
+                return cachedScreenResolution =
+                        (int) ((XlibWrapper.DisplayWidth(display,
+                                XlibWrapper.DefaultScreen(display)) * 25.4) /
+                                XlibWrapper.DisplayWidthMM(display,
+                                        XlibWrapper.DefaultScreen(display)));
+            } finally {
+                awtUnlock();
+            }
         }
+        return cachedScreenResolution;
     }
 
     static native long getDefaultXColormap();
@@ -1506,6 +1926,7 @@ public final class XToolkit extends UNIXToolkit implements Runnable {
                                                      localEnv.displayChanged());
             }
         }
+        super.initializeDesktopProperties();
     }
 
     /**
@@ -1767,6 +2188,8 @@ public final class XToolkit extends UNIXToolkit implements Runnable {
     static void setupModifierMap() {
         final int metaL = keysymToPrimaryKeycode(XKeySymConstants.XK_Meta_L);
         final int metaR = keysymToPrimaryKeycode(XKeySymConstants.XK_Meta_R);
+        final int superL = keysymToPrimaryKeycode(XKeySymConstants.XK_Super_L);
+        final int superR = keysymToPrimaryKeycode(XKeySymConstants.XK_Super_R);
         final int altL = keysymToPrimaryKeycode(XKeySymConstants.XK_Alt_L);
         final int altR = keysymToPrimaryKeycode(XKeySymConstants.XK_Alt_R);
         final int numLock = keysymToPrimaryKeycode(XKeySymConstants.XK_Num_Lock);
@@ -1799,7 +2222,8 @@ public final class XToolkit extends UNIXToolkit implements Runnable {
                         break;
                     }
                     if (metaMask == 0 &&
-                        (keycode == metaL || keycode == metaR))
+                        (keycode == metaL || keycode == metaR ||
+                         keycode == superL || keycode == superR))
                     {
                         metaMask = modmask[modn];
                         break;
@@ -2357,6 +2781,58 @@ public final class XToolkit extends UNIXToolkit implements Runnable {
         }
     }
 
+    private static volatile boolean hasXInputExtension = false;
+
+    public static boolean isXInputEnabled() {
+        return hasXInputExtension;
+    }
+
+    public static void checkXInput() {
+        awtLock();
+        try {
+            String extensionName = "XInputExtension";
+            boolean hasExtension = XlibWrapper.XQueryExtension(XToolkit.getDisplay(), extensionName,
+                    XlibWrapper.iarg1, XlibWrapper.iarg2, XlibWrapper.iarg3);
+            if (!hasExtension) {
+                log.warning("X Input extension isn't available, error: {0}", Native.getInt(XlibWrapper.iarg1));
+                return;
+            }
+
+            final int requiredMajor = 2;
+            final int requiredMinor = 2;
+            Native.putInt(XlibWrapper.iarg1, requiredMajor);
+            Native.putInt(XlibWrapper.iarg2, requiredMinor);
+            int status = XlibWrapper.XIQueryVersion(XToolkit.getDisplay(), XlibWrapper.iarg1, XlibWrapper.iarg2);
+            if (status == XConstants.BadRequest) {
+                log.warning("X Input2 not supported in the server");
+                return;
+            }
+
+            int major = Native.getInt(XlibWrapper.iarg1);
+            int minor = Native.getInt(XlibWrapper.iarg2);
+            if (major >= requiredMajor && minor >= requiredMinor) {
+                hasXInputExtension = true;
+            } else {
+                log.warning("Desired version is 2.2, server version is {0}.{1}", major, minor);
+            }
+        } finally {
+            awtUnlock();
+        }
+    }
+
+    public static XIDeviceEvent GetXIDeviceEvent(XGenericEventCookie cookie) {
+        return new XIDeviceEvent(cookie.get_data());
+    }
+
+    public static int XISelectEvents(long display, long window, long mask, int deviceid) {
+        if (isXInputEnabled()) {
+            return XlibWrapper.XISelectEvents(display, window, mask, deviceid);
+        } else {
+            log.warning("Attempting to select xi events while xinput isn't available");
+            return XConstants.BadRequest;
+        }
+    }
+
     private static long eventNumber;
     public static long getEventNumber() {
         awtLock();
@@ -2515,11 +2991,33 @@ public final class XToolkit extends UNIXToolkit implements Runnable {
         return ((X11GraphicsConfig)gc).isTranslucencyCapable();
     }
 
+    @Override
+    public boolean popupMenusAreSpecial() {
+        return XWM.isKDE2();
+    }
+
     /**
      * Returns the value of "sun.awt.disablegrab" property. Default
      * value is {@code false}.
      */
     public static boolean getSunAwtDisableGrab() {
         return Boolean.getBoolean("sun.awt.disablegrab");
+    }
+
+    static synchronized boolean isXWayland() {
+        if (isXWayland == null) {
+            isXWayland = getEnv("WAYLAND_DISPLAY") != null;
+        }
+        return isXWayland;
+    }
+
+    /**
+     * Checks if the window manager supports _NET_WM_MOVERESIZE protocol.
+     *
+     * @return {@code true} if _NET_WM_MOVERESIZE is supported by the
+     * window manager and false otherwise.
+     */
+    boolean isWindowMoveSupported() {
+        return XWM.isWMMoveResizeSupported();
     }
 }

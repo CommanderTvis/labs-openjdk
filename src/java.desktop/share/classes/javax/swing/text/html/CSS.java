@@ -97,6 +97,7 @@ import javax.swing.text.View;
  *   <li>list-style-image
  *   <li>list-style-type
  *   <li>list-style-position
+ *   <li>overflow-wrap
  * </ul>
  * The following are modeled, but currently not rendered.
  * <ul><li>font-variant
@@ -496,6 +497,14 @@ public class CSS implements Serializable {
             new Attribute("margin-top", "0", false);
 
         /**
+         * CSS attribute "overflow-wrap".
+         *
+         * TODO: make public when upstreaming the fix
+         */
+        static final Attribute OVERFLOW_WRAP =
+                new Attribute("overflow-wrap", "normal", true);
+
+        /**
          * CSS attribute "padding".
          */
         public static final Attribute PADDING =
@@ -598,7 +607,8 @@ public class CSS implements Serializable {
             PADDING_TOP, TEXT_ALIGN, TEXT_DECORATION, TEXT_INDENT, TEXT_TRANSFORM,
             VERTICAL_ALIGN, WORD_SPACING, WHITE_SPACE, WIDTH,
             BORDER_SPACING, CAPTION_SIDE,
-            MARGIN_LEFT_LTR, MARGIN_LEFT_RTL, MARGIN_RIGHT_LTR, MARGIN_RIGHT_RTL
+            MARGIN_LEFT_LTR, MARGIN_LEFT_RTL, MARGIN_RIGHT_LTR, MARGIN_RIGHT_RTL,
+            OVERFLOW_WRAP
         };
 
         private static final Attribute[] ALL_MARGINS =
@@ -838,22 +848,6 @@ public class CSS implements Serializable {
         CssValue conv = (CssValue) valueConvertor.get(key);
         Object r = conv.parseCssValue(value);
         return r != null ? r : conv.parseCssValue(key.getDefaultValue());
-    }
-
-    static Object mergeTextDecoration(String value) {
-        if (value.startsWith("none")) {
-            return null;
-        }
-
-        boolean underline = value.contains("underline");
-        boolean strikeThrough = value.contains("line-through");
-        if (!underline && !strikeThrough) {
-            return null;
-        }
-        String newValue = underline && strikeThrough
-                          ? "underline,line-through"
-                          : (underline ? "underline" : "line-through");
-        return new StringValue().parseCssValue(newValue);
     }
 
     /**

@@ -388,8 +388,8 @@ OGLSD_InitOGLWindow(JNIEnv *env, OGLSDOps *oglsdo)
     oglsdo->yOffset = 0;
     glxsdo->xdrawable = window;
 
-    J2dTraceLn2(J2D_TRACE_VERBOSE, "  created window: w=%d h=%d",
-                oglsdo->width, oglsdo->height);
+    J2dTraceLn(J2D_TRACE_VERBOSE, "  created window: w=%d h=%d",
+               oglsdo->width, oglsdo->height);
 
     return JNI_TRUE;
 }

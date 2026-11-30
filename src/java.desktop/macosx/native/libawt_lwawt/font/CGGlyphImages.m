@@ -31,6 +31,7 @@
 #import "fontscalerdefs.h" // contains the definition of GlyphInfo struct
 
 #import "sun_awt_SunHints.h"
+#import "LWCToolkit.h"
 
 //#define USE_IMAGE_ALIGNED_MEMORY 1
 //#define CGGI_DEBUG 1
@@ -288,25 +289,28 @@ CGGI_ConvertBWPixelToByteGray(UInt32 p)
 static void
 CGGI_CopyImageFromCanvasToAlphaInfo(CGGI_GlyphCanvas *canvas, GlyphInfo *info)
 {
-    UInt32 *src = (UInt32 *)canvas->image->data;
     size_t srcRowWidth = canvas->image->width;
     size_t srcHeight = canvas->image->height;
 
-    UInt8 *dest = (UInt8 *)info->image;
     size_t destRowWidth = info->width;
-
     size_t height = info->height;
 
-    size_t y;
+    for (int sy = 0; sy < info->subpixelResolutionY; sy++) {
+        for (int sx = 0; sx < info->subpixelResolutionX; sx++) {
+            UInt32 *src = (UInt32 *)canvas->image->data + sy * height * srcRowWidth + sx * destRowWidth;
+            UInt8 *dest = (UInt8 *)info->image + (info->subpixelResolutionX * sy + sx) * destRowWidth * height;
 
-    // fill empty glyph image with black-on-white glyph
-    for (y = 0; y < height && y < srcHeight; y++) {
-        size_t destRow = y * destRowWidth;
-        size_t srcRow = y * srcRowWidth;
-        size_t x;
-        for (x = 0; x < destRowWidth && x < srcRowWidth; x++) {
-            UInt32 p = src[srcRow + x];
-            dest[destRow + x] = CGGI_ConvertBWPixelToByteGray(p);
+            size_t y;
+            // fill empty glyph image with black-on-white glyph
+            for (y = 0; y < height && y < srcHeight; y++) {
+                size_t destRow = y * destRowWidth;
+                size_t srcRow = y * srcRowWidth;
+                size_t x;
+                for (x = 0; x < destRowWidth && x < srcRowWidth; x++) {
+                    UInt32 p = src[srcRow + x];
+                    dest[destRow + x] = CGGI_ConvertBWPixelToByteGray(p);
+                }
+            }
         }
     }
 }
@@ -358,6 +362,8 @@ typedef struct CGGI_GlyphInfoDescriptor {
 typedef struct CGGI_RenderingMode {
     CGGI_GlyphInfoDescriptor *glyphDescriptor;
     JRSFontRenderingStyle cgFontMode;
+    bool lcdRendering;
+    bool subpixelResolution;
 } CGGI_RenderingMode;
 
 static CGGI_GlyphInfoDescriptor grey =
@@ -380,15 +386,25 @@ CGGI_GetRenderingMode(const AWTStrike *strike)
     mode.cgFontMode = strike->fStyle;
     NSException *e = nil;
 
+#ifdef USE_IMAGE_ALIGNED_MEMORY
+    mode.subpixelResolution = false;
+#else
+    mode.subpixelResolution = strike->fAAStyle == sun_awt_SunHints_INTVAL_TEXT_ANTIALIAS_ON &&
+                              strike->fFmHint == sun_awt_SunHints_INTVAL_FRACTIONALMETRICS_ON &&
+                              (strike->fSubpixelResolutionX > 1 || strike->fSubpixelResolutionY > 1);
+#endif
+
     switch (strike->fAAStyle) {
     case sun_awt_SunHints_INTVAL_TEXT_ANTIALIAS_OFF:
     case sun_awt_SunHints_INTVAL_TEXT_ANTIALIAS_ON:
+        mode.lcdRendering = false;
         mode.glyphDescriptor = &grey;
         break;
     case sun_awt_SunHints_INTVAL_TEXT_ANTIALIAS_LCD_HRGB:
     case sun_awt_SunHints_INTVAL_TEXT_ANTIALIAS_LCD_HBGR:
     case sun_awt_SunHints_INTVAL_TEXT_ANTIALIAS_LCD_VRGB:
     case sun_awt_SunHints_INTVAL_TEXT_ANTIALIAS_LCD_VBGR:
+        mode.lcdRendering = true;
         mode.glyphDescriptor = &rgb;
         break;
     case sun_awt_SunHints_INTVAL_TEXT_ANTIALIAS_GASP:
@@ -437,7 +453,7 @@ CGGI_InitCanvas(CGGI_GlyphCanvas *canvas,
     }
 
     uint32_t bmpInfo = kCGImageAlphaPremultipliedFirst;
-    if (mode->glyphDescriptor == &rgb) {
+    if (mode->lcdRendering) {
         bmpInfo |= kCGBitmapByteOrder32Host;
     }
 
@@ -532,8 +548,8 @@ CGGI_ClearCanvas(CGGI_GlyphCanvas *canvas, GlyphInfo *info, bool transparent)
 {
     vImage_Buffer canvasRectToClear;
     canvasRectToClear.data = canvas->image->data;
-    canvasRectToClear.height = info->height;
-    canvasRectToClear.width = info->width;
+    canvasRectToClear.height = info->height * info->subpixelResolutionY;
+    canvasRectToClear.width = info->width * info->subpixelResolutionX;
     if (canvas->image->width < canvasRectToClear.width) {
           canvasRectToClear.width = canvas->image->width;
     }
@@ -567,7 +583,8 @@ CGGI_ClearCanvas(CGGI_GlyphCanvas *canvas, GlyphInfo *info, bool transparent)
 static inline GlyphInfo *
 CGGI_CreateNewGlyphInfoFrom(CGSize advance, CGRect bbox,
                             const AWTStrike *strike,
-                            const CGGI_GlyphInfoDescriptor *glyphDescriptor)
+                            const CGGI_GlyphInfoDescriptor *glyphDescriptor,
+                            bool subpixelResolution)
 {
     size_t pixelSize = glyphDescriptor->pixelSize;
 
@@ -579,8 +596,23 @@ CGGI_CreateNewGlyphInfoFrom(CGSize advance, CGRect bbox,
     bbox.origin.x -= CGGI_GLYPH_BBOX_PADDING;
     bbox.origin.y -= CGGI_GLYPH_BBOX_PADDING;
 
-    vImagePixelCount width = ceilf(bbox.size.width);
-    vImagePixelCount height = ceilf(bbox.size.height);
+    int subpixelResX = 1;
+    int subpixelResY = 1;
+    int topLeftX, topLeftY;
+    vImagePixelCount width, height;
+    if (subpixelResolution) {
+        subpixelResX = strike->fSubpixelResolutionX;
+        subpixelResY = strike->fSubpixelResolutionY;
+        topLeftX = floorf(bbox.origin.x);
+        topLeftY = floorf(bbox.origin.y);
+        width = ceilf(bbox.origin.x + bbox.size.width) - topLeftX;
+        height = ceilf(bbox.origin.y + bbox.size.height) - topLeftY;
+    } else {
+        topLeftX = round(bbox.origin.x);
+        topLeftY = round(bbox.origin.y);
+        width = ceilf(bbox.size.width);
+        height = ceilf(bbox.size.height);
+    }
 
     // if the glyph is larger than 1MB, don't even try...
     // the GlyphVector path should have taken over by now
@@ -596,24 +628,31 @@ CGGI_CreateNewGlyphInfoFrom(CGSize advance, CGRect bbox,
     }
     advance = CGSizeApplyAffineTransform(advance, strike->fDevTx);
 
+    int imageBytes = height * width * pixelSize;
+    int extraPixelStorage = (strike->fAAStyle == sun_awt_SunHints_INTVAL_TEXT_ANTIALIAS_LCD_HRGB &&
+                             strike->fFmHint == sun_awt_SunHints_INTVAL_FRACTIONALMETRICS_ON) ? 3 : 0;
+
 #ifdef USE_IMAGE_ALIGNED_MEMORY
     // create separate memory
     GlyphInfo *glyphInfo = (GlyphInfo *)malloc(sizeof(GlyphInfo));
-    void *image = (void *)malloc(height * width * pixelSize);
+    void *image = (void *)malloc(imageBytes + extraPixelStorage);
 #else
     // create a GlyphInfo struct fused to the image it points to
     GlyphInfo *glyphInfo = (GlyphInfo *)malloc(sizeof(GlyphInfo) +
-                                               height * width * pixelSize);
+            (imageBytes + extraPixelStorage) * subpixelResX * subpixelResY);
 #endif
 
     glyphInfo->advanceX = advance.width;
     glyphInfo->advanceY = advance.height;
-    glyphInfo->topLeftX = round(bbox.origin.x);
-    glyphInfo->topLeftY = round(bbox.origin.y);
+    glyphInfo->topLeftX = topLeftX;
+    glyphInfo->topLeftY = topLeftY;
     glyphInfo->width = width;
     glyphInfo->height = height;
     glyphInfo->rowBytes = width * pixelSize;
     glyphInfo->cellInfo = NULL;
+    glyphInfo->subpixelResolutionX = subpixelResX;
+    glyphInfo->subpixelResolutionY = subpixelResY;
+    glyphInfo->format = (UInt8) pixelSize;
 
 #ifdef USE_IMAGE_ALIGNED_MEMORY
     glyphInfo->image = image;
@@ -621,11 +660,27 @@ CGGI_CreateNewGlyphInfoFrom(CGSize advance, CGRect bbox,
     glyphInfo->image = ((void *)glyphInfo) + sizeof(GlyphInfo);
 #endif
 
+    int i;
+    for (i = 0; i < extraPixelStorage; i++) (glyphInfo->image)[imageBytes + i] = 0;
+
     return glyphInfo;
 }
 
 
 #pragma mark --- Glyph Striking onto Canvas ---
+
+#define RENDER_GLYPH_BATCH_SIZE 16
+#define RENDER_GLYPH_ARRAY_INIT_8 glyph,glyph,glyph,glyph,glyph,glyph,glyph,glyph
+#define RENDER_GLYPH_ARRAY_INIT RENDER_GLYPH_ARRAY_INIT_8,RENDER_GLYPH_ARRAY_INIT_8
+
+static CTFontRef CopyFontWithSize(CTFontRef originalFont, CGFloat size) {
+    CTFontDescriptorRef descriptor = NULL;
+    CGFontRef cgFont = CTFontCopyGraphicsFont(originalFont, &descriptor);
+    CTFontRef result = CTFontCreateWithGraphicsFont(cgFont, size, NULL, descriptor);
+    if (cgFont) CFRelease(cgFont);
+    if (descriptor) CFRelease(descriptor);
+    return result;
+}
 
 /*
  * Clears the canvas, strikes the glyph with CoreGraphics, and then
@@ -634,7 +689,7 @@ CGGI_CreateNewGlyphInfoFrom(CGSize advance, CGRect bbox,
 static inline void
 CGGI_CreateImageForGlyph
     (CGGI_GlyphCanvas *canvas, const CGGlyph glyph,
-     GlyphInfo *info, const CGGI_GlyphInfoDescriptor *glyphDescriptor, const AWTStrike *strike, CTFontRef font)
+     GlyphInfo *info, const CGGI_GlyphInfoDescriptor *glyphDescriptor, const AWTStrike *strike, CTFontRef font, const bool isCatalinaOrAbove)
 {
     if (isnan(info->topLeftX) || isnan(info->topLeftY)) {
         // Explicitly set glyphInfo width/height to be 0 to ensure
@@ -649,12 +704,14 @@ CGGI_CreateImageForGlyph
 
     // clean the canvas
     CGGI_ClearCanvas(canvas, info, glyphDescriptor == &argb);
+    CGContextSetShouldAntialias(canvas->context, strike->fAAStyle != sun_awt_SunHints_INTVAL_TEXT_ANTIALIAS_OFF);
 
     // strike the glyph in the upper right corner
     CGFloat x = -info->topLeftX;
     CGFloat y = canvas->image->height + info->topLeftY;
 
-    if (glyphDescriptor == &argb) {
+    CGPoint subpixelOffset = CGPointMake(1.0 / (float) info->subpixelResolutionX, 1.0 / (float) info->subpixelResolutionY);
+    if (isCatalinaOrAbove || glyphDescriptor == &argb) {
         // Emoji glyphs are not rendered by CGContextShowGlyphsAtPoint.
         // Also, it's not possible to use transformation matrix to get the emoji glyph
         // rendered for the desired font size - actual-size font object is needed.
@@ -662,25 +719,52 @@ CGGI_CreateImageForGlyph
         // which calculates glyph metrics.
 
         CGAffineTransform matrix = CGContextGetTextMatrix(canvas->context);
-        CGFloat fontSize = sqrt(fabs(matrix.a * matrix.d - matrix.b * matrix.c));
-        CTFontRef sizedFont = CTFontCreateCopyWithSymbolicTraits(font, fontSize, NULL, 0, 0);
+        // Set actual font size from transformation matrix for color glyphs
+        CGFloat fontSize = glyphDescriptor != &argb ? strike->fSize :
+                           sqrt(fabs(matrix.a * matrix.d - matrix.b * matrix.c));
+        CTFontRef sizedFont = CopyFontWithSize(font, fontSize);
 
         CGFloat normFactor = 1.0 / fontSize;
         CGAffineTransform normalizedMatrix = CGAffineTransformScale(matrix, normFactor, normFactor);
         CGContextSetTextMatrix(canvas->context, normalizedMatrix);
 
-        CGPoint userPoint = CGPointMake(x, y);
         CGAffineTransform normalizedMatrixInv = CGAffineTransformInvert(normalizedMatrix);
-        CGPoint textPoint = CGPointApplyAffineTransform(userPoint, normalizedMatrixInv);
 
-        CTFontDrawGlyphs(sizedFont, &glyph, &textPoint, 1, canvas->context);
+        // Render glyphs with subpixel offsets in batches up to 16 per draw call.
+        // Maximum subpixel resolution is 16 in each dimension, which is 256 total images, which is too crazy.
+        // In practice 4x1 is enough, so we can draw up to something like 4x4 in one call.
+        const CGGlyph glyphs[RENDER_GLYPH_BATCH_SIZE] = {RENDER_GLYPH_ARRAY_INIT};
+        CGPoint glyphPositions[RENDER_GLYPH_BATCH_SIZE];
+
+        int glyphIndex = 0;
+        for (int sy = 0; sy < info->subpixelResolutionY; sy++) {
+            for (int sx = 0; sx < info->subpixelResolutionX; sx++) {
+                CGPoint userPoint = CGPointMake(x + info->width * sx + subpixelOffset.x * (float) sx,
+                                                y - info->height * sy - subpixelOffset.y * (float) sy);
+                glyphPositions[glyphIndex] = CGPointApplyAffineTransform(userPoint, normalizedMatrixInv);
+                glyphIndex++;
+                if (glyphIndex >= RENDER_GLYPH_BATCH_SIZE) {
+                    CTFontDrawGlyphs(sizedFont, glyphs, glyphPositions, glyphIndex, canvas->context);
+                    glyphIndex = 0;
+                }
+            }
+        }
+        if (glyphIndex > 0) {
+            CTFontDrawGlyphs(sizedFont, glyphs, glyphPositions, glyphIndex, canvas->context);
+        }
 
         CFRelease(sizedFont);
         // restore context's original state
         CGContextSetTextMatrix(canvas->context, matrix);
         CGContextSetFontSize(canvas->context, 1); // CTFontDrawGlyphs tampers with it
     } else {
-        CGContextShowGlyphsAtPoint(canvas->context, x, y, &glyph, 1);
+        for (int sy = 0; sy < info->subpixelResolutionY; sy++) {
+            for (int sx = 0; sx < info->subpixelResolutionX; sx++) {
+                CGContextShowGlyphsAtPoint(canvas->context,
+                                           x + info->width * sx + subpixelOffset.x * (float) sx,
+                                           y - info->height * sy - subpixelOffset.y * (float) sy, &glyph, 1);
+            }
+        }
     }
 
     // copy the glyph from the canvas into the info
@@ -693,10 +777,13 @@ CGGI_CreateImageForGlyph
 static inline GlyphInfo *
 CGGI_CreateImageForUnicode
     (CGGI_GlyphCanvas *canvas, const AWTStrike *strike,
-     const CGGI_RenderingMode *mode, const UnicodeScalarValue uniChar)
+     const CGGI_RenderingMode *mode, const UnicodeScalarValue uniChar,
+     const bool isCatalinaOrAbove)
 {
-    // save the state of the world
+    // save the graphics state
     CGContextSaveGState(canvas->context);
+    // text matrix is not considered part of graphics state
+    CGAffineTransform originalTx = CGContextGetTextMatrix(canvas->context);
 
     // get the glyph, measure it using CG
     CGGlyph glyph;
@@ -713,20 +800,22 @@ CGGI_CreateImageForUnicode
         fallback = CTS_CopyCTFallbackFontAndGlyphForUnicode(strike->fAWTFont, (const UTF16Char *)&charRef, &glyph, 1);
     }
 
-    CGAffineTransform tx = strike->fTx;
     JRSFontRenderingStyle style = JRSFontAlignStyleForFractionalMeasurement(strike->fStyle);
-
-    CGRect bbox;
-    CGSize advance;
-    CGGlyphImages_GetGlyphMetrics(fallback, &tx, style, &glyph, 1, &bbox, &advance);
 
     CGGI_GlyphInfoDescriptor *glyphDescriptor = CGGI_GetGlyphInfoDescriptor(mode, fallback);
 
+    bool subpixelResolution = mode->subpixelResolution && glyphDescriptor == &grey;
+
+    CGRect bbox;
+    CGSize advance;
+    CGGlyphImages_GetGlyphMetrics(fallback, &strike->fTx, strike->fSize, style, &glyph, 1, &bbox, &advance, isCatalinaOrAbove);
+
+
     // create the Sun2D GlyphInfo we are going to strike into
-    GlyphInfo *info = CGGI_CreateNewGlyphInfoFrom(advance, bbox, strike, glyphDescriptor);
+    GlyphInfo *info = CGGI_CreateNewGlyphInfoFrom(advance, bbox, strike, glyphDescriptor, subpixelResolution);
 
     // fix the context size, just in case the substituted character is unexpectedly large
-    CGGI_SizeCanvas(canvas, info->width, info->height, mode);
+    CGGI_SizeCanvas(canvas, info->width * info->subpixelResolutionX, info->height * info->subpixelResolutionY, mode);
 
     // align the transform for the real CoreText strike
     CGContextSetTextMatrix(canvas->context, strike->fAltTx);
@@ -736,10 +825,11 @@ CGGI_CreateImageForUnicode
     CFRelease(cgFallback);
 
     // clean the canvas - align, strike, and copy the glyph from the canvas into the info
-    CGGI_CreateImageForGlyph(canvas, glyph, info, glyphDescriptor, strike, fallback);
+    CGGI_CreateImageForGlyph(canvas, glyph, info, glyphDescriptor, strike, fallback, isCatalinaOrAbove);
 
-    // restore the state of the world
+    // restore graphics state
     CGContextRestoreGState(canvas->context);
+    CGContextSetTextMatrix(canvas->context, originalTx);
 
     CFRelease(fallback);
 #ifdef CGGI_DEBUG
@@ -782,13 +872,15 @@ CGGI_FillImagesForGlyphsWithSizedCanvas(CGGI_GlyphCanvas *canvas,
     CTFontRef mainFont = (CTFontRef)strike->fAWTFont->fFont;
     CGGI_GlyphInfoDescriptor* mainFontDescriptor = CGGI_GetGlyphInfoDescriptor(mode, mainFont);
 
+    const bool isMojaveOrAbove = IS_OSX_GT10_13;
     CFIndex i;
     for (i = 0; i < len; i++) {
         GlyphInfo *info = (GlyphInfo *)jlong_to_ptr(glyphInfos[i]);
         if (info != NULL) {
-            CGGI_CreateImageForGlyph(canvas, glyphs[i], info, mainFontDescriptor, strike, mainFont);
+            CGGI_CreateImageForGlyph(canvas, glyphs[i], info, mainFontDescriptor,
+                                     strike, (CTFontRef)strike->fAWTFont->fFont, isMojaveOrAbove);
         } else {
-            info = CGGI_CreateImageForUnicode(canvas, strike, mode, uniChars[i]);
+            info = CGGI_CreateImageForUnicode(canvas, strike, mode, uniChars[i], isMojaveOrAbove);
             glyphInfos[i] = ptr_to_jlong(info);
         }
 #ifdef CGGI_DEBUG
@@ -845,7 +937,7 @@ CGGI_FillImagesForGlyphs(jlong *glyphInfos, const AWTStrike *strike,
     NSMutableDictionary *threadDict =
         [[NSThread currentThread] threadDictionary];
 
-    NSString* theKey = (mode->glyphDescriptor == &rgb) ?
+    NSString* theKey = mode->lcdRendering ?
         threadLocalLCDCanvasKey : threadLocalAACanvasKey;
 
     CGGI_GlyphCanvas *canvas = [threadDict objectForKey:theKey];
@@ -876,11 +968,10 @@ CGGI_CreateGlyphInfos(jlong *glyphInfos, const AWTStrike *strike,
                       CGSize advances[], CGRect bboxes[], const CFIndex len)
 {
     AWTFont *font = strike->fAWTFont;
-    CGAffineTransform tx = strike->fTx;
     JRSFontRenderingStyle bboxCGMode = JRSFontAlignStyleForFractionalMeasurement(strike->fStyle);
 
     CTFontRef fontRef = (CTFontRef)font->fFont;
-    CGGlyphImages_GetGlyphMetrics(fontRef, &tx, bboxCGMode, glyphs, len, bboxes, advances);
+    CGGlyphImages_GetGlyphMetrics(fontRef, &strike->fTx, strike->fSize, bboxCGMode, glyphs, len, bboxes, advances, IS_OSX_GT10_14);
     CGGI_GlyphInfoDescriptor* mainFontDescriptor = CGGI_GetGlyphInfoDescriptor(mode, fontRef);
 
     size_t maxWidth = 1;
@@ -898,9 +989,15 @@ CGGI_CreateGlyphInfos(jlong *glyphInfos, const AWTStrike *strike,
         CGSize advance = advances[i];
         CGRect bbox = bboxes[i];
 
-        GlyphInfo *glyphInfo = CGGI_CreateNewGlyphInfoFrom(advance, bbox, strike, mainFontDescriptor);
-        if (maxWidth < glyphInfo->width)   maxWidth = glyphInfo->width;
-        if (maxHeight < glyphInfo->height) maxHeight = glyphInfo->height;
+        GlyphInfo *glyphInfo = CGGI_CreateNewGlyphInfoFrom(advance, bbox, strike,
+                                                           mainFontDescriptor,
+                                                           mode->subpixelResolution);
+
+        int w = glyphInfo->width * glyphInfo->subpixelResolutionX;
+        int h = glyphInfo->height * glyphInfo->subpixelResolutionY;
+
+        if (maxWidth < w)   maxWidth = w;
+        if (maxHeight < h) maxHeight = h;
 
         glyphInfos[i] = ptr_to_jlong(glyphInfo);
     }
@@ -1006,11 +1103,13 @@ CGGlyphImages_GetGlyphImagePtrs(jlong glyphInfos[],
 void
 CGGlyphImages_GetGlyphMetrics(const CTFontRef font,
                               const CGAffineTransform *tx,
+                              CGFloat fontSize,
                               const JRSFontRenderingStyle style,
                               const CGGlyph glyphs[],
                               size_t count,
                               CGRect bboxes[],
-                              CGSize advances[]) {
+                              CGSize advances[],
+                              const bool isCatalinaOrAbove) {
 
     if (TX_FIXED_UNSAFE(tx->a) || TX_FIXED_UNSAFE(tx->b) || TX_FIXED_UNSAFE(tx->c) ||
         TX_FIXED_UNSAFE(tx->d) || TX_FIXED_UNSAFE(tx->tx) || TX_FIXED_UNSAFE(tx->tx)) {
@@ -1032,14 +1131,13 @@ CGGlyphImages_GetGlyphMetrics(const CTFontRef font,
         return;
     }
 
-    if (IsEmojiFont(font)) {
+    if (isCatalinaOrAbove || IsEmojiFont(font)) {
         // Glyph metrics for emoji font are not strictly proportional to font size,
         // so we need to construct real-sized font object to calculate them.
         // The logic here must match the logic in CGGI_CreateImageForGlyph,
         // which performs glyph drawing.
 
-        CGFloat fontSize = sqrt(fabs(tx->a * tx->d - tx->b * tx->c));
-        CTFontRef sizedFont = CTFontCreateCopyWithSymbolicTraits(font, fontSize, NULL, 0, 0);
+        CTFontRef sizedFont = CopyFontWithSize(font, fontSize);
 
         if (bboxes) {
             // JRSFontGetBoundingBoxesForGlyphsAndStyle works incorrectly for AppleColorEmoji font:

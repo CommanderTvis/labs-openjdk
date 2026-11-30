@@ -54,6 +54,8 @@
 #include "debug_trace.h"
 #include "debug_mem.h"
 
+#include "java_rc.h"
+
 #include "ComCtl32Util.h"
 #include "DllUtil.h"
 
@@ -69,7 +71,6 @@ extern BOOL initScreens(JNIEnv *env);
 extern "C" void awt_dnd_initialize();
 extern "C" void awt_dnd_uninitialize();
 extern "C" void awt_clipboard_uninitialize(JNIEnv *env);
-extern "C" BOOL g_bUserHasChangedInputLang;
 
 extern CriticalSection windowMoveLock;
 extern BOOL windowMoveLockHeld;
@@ -162,6 +163,8 @@ extern "C" JNIEXPORT jboolean JNICALL AWTIsHeadless() {
 #define AWT_DISPLAYCHANGE_RETRY_DELAY 250
 #define AWT_DISPLAYCHANGE_RETRY_LIMIT 20
 
+static BOOL CALLBACK UpdateAllThreadWindowSizes(HWND hWnd, LPARAM);
+
 class DisplayChangeHandler {
 public:
     static BOOL Handle(JNIEnv *env, HWND hWnd) {
@@ -172,6 +175,8 @@ public:
         }
 
         OnDisplayChangeSucceeded(hWnd);
+
+        ::EnumThreadWindows(AwtToolkit::MainThread(), (WNDENUMPROC)UpdateAllThreadWindowSizes, 0);
 
         // Notify Java side - call WToolkit.displayChanged()
         jclass clazz = env->FindClass("sun/awt/windows/WToolkit");
@@ -229,6 +234,9 @@ private:
 
 int DisplayChangeHandler::retryCount = 0;
 BOOL DisplayChangeHandler::recoveryPending = FALSE;
+
+AdjustWindowRectExForDpiFunc* AwtToolkit::lpAdjustWindowRectExForDpi = NULL;
+GetDpiForWindowFunc* AwtToolkit::lpGetDpiForWindow = NULL;
 
 static LPCTSTR szAwtToolkitClassName = TEXT("SunAwtToolkit");
 
@@ -728,6 +736,13 @@ BOOL AwtToolkit::Initialize() {
 
     awt_dnd_initialize();
 
+    HMODULE hLibUser32Dll = JDK_LoadSystemLibrary("User32.dll");
+    if (hLibUser32Dll != NULL) {
+        lpAdjustWindowRectExForDpi = (AdjustWindowRectExForDpiFunc*)GetProcAddress(hLibUser32Dll, "AdjustWindowRectExForDpi");
+        lpGetDpiForWindow = (GetDpiForWindowFunc*)GetProcAddress(hLibUser32Dll, "GetDpiForWindow");
+        ::FreeLibrary(hLibUser32Dll);
+    }
+
     /*
      * Initialization of the touch keyboard related variables.
      */
@@ -747,6 +762,13 @@ BOOL AwtToolkit::Initialize() {
 
     tk.m_touchKbrdAutoShowIsEnabled = env->CallStaticBooleanMethod(
         sunToolkitCls, isTouchKeyboardAutoShowEnabledMID);
+
+    BOOL tracking = FALSE;
+    int result = 0;
+    result = ::SystemParametersInfo(SPI_GETACTIVEWINDOWTRACKING, 0,
+                                  &tracking, 0);
+
+    tk.m_active_window_tracking_mode_enabled = (tracking && (result != 0));
 
     CATCH_BAD_ALLOC_RET(FALSE);
 
@@ -852,6 +874,10 @@ BOOL AwtToolkit::IsDynamicLayoutSet() {
     return m_isDynamicLayoutSet;
 }
 
+BOOL AwtToolkit::IsActiveWindowTrackingEnabled() {
+    return m_active_window_tracking_mode_enabled;
+}
+
 BOOL AwtToolkit::IsDynamicLayoutSupported() {
     // SPI_GETDRAGFULLWINDOWS is only supported on Win95 if
     // Windows Plus! is installed.  Otherwise, box frame resize.
@@ -955,6 +981,20 @@ void AwtToolkit::DestroyComponentHWND(HWND hwnd)
 void SpyWinMessage(HWND hwnd, UINT message, LPCTSTR szComment);
 #endif
 
+static BOOL CALLBACK UpdateAllThreadWindowSizes(HWND hWnd, LPARAM)
+{
+    TRY;
+    AwtComponent *c = AwtComponent::GetComponent(hWnd);
+    if (c) {
+        RECT r;
+        GetWindowRect(hWnd, &r);
+        c->WmSize(SIZENORMAL, r.right-r.left, r.bottom-r.top);
+        c->Invalidate(NULL);
+    }
+    return TRUE;
+    CATCH_BAD_ALLOC_RET(FALSE);
+}
+
 /*
  * An AwtToolkit window is just a means of routing toolkit messages to here.
  */
@@ -1049,6 +1089,14 @@ LRESULT CALLBACK AwtToolkit::WndProc(HWND hWnd, UINT message,
       }
 // Remove this define when we move to newer (XP) version of SDK.
 #define WM_THEMECHANGED                 0x031A
+
+#ifndef WM_DWMCOMPOSITIONCHANGED
+#define WM_DWMCOMPOSITIONCHANGED        0x031E
+#define WM_DWMNCRENDERINGCHANGED        0x031F
+#define WM_DWMCOLORIZATIONCOLORCHANGED  0x0320
+#define WM_DWMWINDOWMAXIMIZEDCHANGED    0x0321
+#endif // WM_DWMCOMPOSITIONCHANGED
+      case WM_DWMCOLORIZATIONCOLORCHANGED:
       case WM_THEMECHANGED: {
           /* Upcall to WToolkit when user changes configuration.
            *
@@ -1064,12 +1112,7 @@ LRESULT CALLBACK AwtToolkit::WndProc(HWND hWnd, UINT message,
           }
           return 0;
       }
-#ifndef WM_DWMCOMPOSITIONCHANGED
-#define WM_DWMCOMPOSITIONCHANGED        0x031E
-#define WM_DWMNCRENDERINGCHANGED        0x031F
-#define WM_DWMCOLORIZATIONCOLORCHANGED  0x0320
-#define WM_DWMWINDOWMAXIMIZEDCHANGED    0x0321
-#endif // WM_DWMCOMPOSITIONCHANGED
+
       case WM_DWMCOMPOSITIONCHANGED: {
           DWMResetCompositionEnabled();
           return 0;
@@ -1258,14 +1301,6 @@ LRESULT CALLBACK AwtToolkit::WndProc(HWND hWnd, UINT message,
           return cmode;
       }
       case WM_AWT_ACTIVATEKEYBOARDLAYOUT: {
-          if (wParam && g_bUserHasChangedInputLang) {
-              // Input language has been changed since the last WInputMethod.getNativeLocale()
-              // call.  So let's honor the user's selection.
-              // Note: we need to check this flag inside the toolkit thread to synchronize access
-              // to the flag.
-              return FALSE;
-          }
-
           if (lParam == (LPARAM)::GetKeyboardLayout(0)) {
               // already active
               return FALSE;
@@ -1282,16 +1317,33 @@ LRESULT CALLBACK AwtToolkit::WndProc(HWND hWnd, UINT message,
           return (LRESULT)activateKeyboardLayout((HKL)lParam);
       }
       case WM_AWT_OPENCANDIDATEWINDOW: {
-          jobject peerObject = (jobject)wParam;
-          AwtComponent* p = (AwtComponent*)JNI_GET_PDATA(peerObject);
+          jobject peerObject = reinterpret_cast<jobject>(wParam);
+          AwtComponent* p = reinterpret_cast<AwtComponent*>( JNI_GET_PDATA(peerObject) );
           DASSERT( !IsBadReadPtr(p, sizeof(AwtObject)));
-          // fix for 4805862: use GET_X_LPARAM and GET_Y_LPARAM macros
-          // instead of LOWORD and HIWORD
-          p->OpenCandidateWindow(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
-          env->DeleteGlobalRef(peerObject);
+
+          ::RECT* caretRect = reinterpret_cast<::RECT*>(lParam);
+          DASSERT( !IsBadReadPtr(caretRect, sizeof(*caretRect)) );
+
+          if ( (p != nullptr) && (caretRect != nullptr) ) {
+              p->OpenCandidateWindow(caretRect->left, caretRect->top, caretRect->right, caretRect->bottom);
+          }
+
+          // Cleaning up
+          if (caretRect != nullptr) {
+              free(caretRect);
+              caretRect = nullptr;
+          }
+          if (peerObject != nullptr) {
+              env->DeleteGlobalRef(peerObject);
+              peerObject = nullptr;
+          }
+          p = nullptr;
+
+          // Returning to AwtToolkit::InvokeInputMethodFunction
           AwtToolkit& tk = AwtToolkit::GetInstance();
           tk.m_inputMethodData = 0;
           ::SetEvent(tk.m_inputMethodWaitEvent);
+
           return 0;
       }
 
@@ -1334,8 +1386,10 @@ LRESULT CALLBACK AwtToolkit::WndProc(HWND hWnd, UINT message,
       }
       /* Session management */
       case WM_QUERYENDSESSION: {
-          /* Shut down cleanly */
-          if (!isSuddenTerminationEnabled) {
+          // Shut down cleanly
+          // If m_messageLoopResult is EXIT_ALL_ENCLOSING_LOOPS means that application is already in process a closing.
+          // No need to repeat such logic via WM_QUERYENDSESSION and WM_ENDSESSION.
+          if (!isSuddenTerminationEnabled || AwtToolkit::GetInstance().m_messageLoopResult == EXIT_ALL_ENCLOSING_LOOPS) {
               return FALSE;
           }
           if (JVM_RaiseSignal(SIGTERM)) {
@@ -1776,6 +1830,8 @@ BOOL AwtToolkit::PreProcessMouseMsg(AwtComponent* p, MSG& msg)
     curPos.x = GET_X_LPARAM(dwCurPos);
     curPos.y = GET_Y_LPARAM(dwCurPos);
     HWND hWndFromPoint = ::WindowFromPoint(curPos);
+    // In case of custom title bar, WindowFromPoint will return root frame, so search further just in case
+    if (hWndFromPoint) ScreenToBottommostChild(hWndFromPoint, curPos.x, curPos.y);
     // hWndFromPoint == 0 if mouse is over a scrollbar
     AwtComponent* mouseComp =
         AwtComponent::GetComponent(hWndFromPoint);
@@ -1939,10 +1995,12 @@ AwtObject* AwtToolkit::LookupCmdID(UINT id)
 
 HICON AwtToolkit::GetAwtIcon()
 {
-    return ::LoadIcon(GetModuleHandle(), TEXT("AWT_ICON"));
+    HICON hIcon = ::LoadIcon(::GetModuleHandle(NULL), MAKEINTRESOURCE(IDI_ICON));
+    if (!hIcon) hIcon = ::LoadIcon(GetModuleHandle(), TEXT("AWT_ICON"));
+    return hIcon;
 }
 
-HICON AwtToolkit::GetAwtIconSm()
+HICON AwtToolkit::GetAwtIconSm(void* pAwtWindow)
 {
     static HICON defaultIconSm = NULL;
     static int prevSmx = 0;
@@ -1951,9 +2009,22 @@ HICON AwtToolkit::GetAwtIconSm()
     int smx = GetSystemMetrics(SM_CXSMICON);
     int smy = GetSystemMetrics(SM_CYSMICON);
 
+    if (AwtWin32GraphicsDevice::IsUiScaleEnabled() && pAwtWindow != NULL) {
+        AwtWindow *wnd = reinterpret_cast<AwtWindow*>(pAwtWindow);
+        Devices::InstanceAccess devices;
+        AwtWin32GraphicsDevice* device = devices->GetDevice(AwtWin32GraphicsDevice::DeviceIndexForWindow(wnd->GetHWnd()));
+        if (device) {
+            smx = 16 * device->GetScaleX();
+            smy = 16 * device->GetScaleY();
+        }
+    }
+
     // Fixed 6364216: LoadImage() may leak memory
     if (defaultIconSm == NULL || smx != prevSmx || smy != prevSmy) {
-        defaultIconSm = (HICON)LoadImage(GetModuleHandle(), TEXT("AWT_ICON"), IMAGE_ICON, smx, smy, 0);
+        defaultIconSm = ::LoadIcon(::GetModuleHandle(NULL), MAKEINTRESOURCE(IDI_ICON));
+        if (!defaultIconSm) {
+            defaultIconSm = (HICON)LoadImage(GetModuleHandle(), TEXT("AWT_ICON"), IMAGE_ICON, smx, smy, 0);
+        }
         prevSmx = smx;
         prevSmy = smy;
     }
@@ -3136,3 +3207,15 @@ LRESULT AwtToolkit::InvokeInputMethodFunction(UINT msg, WPARAM wParam, LPARAM lP
         return 0;
     }
 }
+
+POINT ScreenToBottommostChild(HWND& w, LONG ncx, LONG ncy) {
+    POINT p;
+    for (;;) {
+        p = {ncx, ncy};
+        ::ScreenToClient(w, &p);
+        HWND t = ::ChildWindowFromPointEx(w, p, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT);
+        if (t == NULL || t == w) return p;
+        w = t;
+    }
+}
+

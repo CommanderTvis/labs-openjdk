@@ -30,6 +30,7 @@ import java.awt.GraphicsConfiguration;
 import java.awt.GraphicsDevice;
 import java.awt.GraphicsEnvironment;
 import java.awt.Insets;
+import java.awt.Point;
 import java.awt.Rectangle;
 import java.awt.Window;
 import java.util.ArrayList;
@@ -38,6 +39,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import sun.awt.image.SurfaceManager;
 import sun.awt.util.ThreadGroupUtils;
@@ -72,6 +74,12 @@ public final class X11GraphicsDevice extends GraphicsDevice
     private volatile Insets insets;
     private boolean shutdownHookRegistered;
     private int scale;
+    private final AtomicBoolean isScaleFactorDefault = new AtomicBoolean(false);
+    private static volatile int xrmXftDpi;
+    private static volatile int xftDpi;
+    private static final int GDK_SCALE;
+    private static final double GDK_DPI_SCALE;
+    private static final double GDK_SCALE_MULTIPLIER;
 
     // Wayland clients are by design not allowed to change the resolution in Wayland.
     // XRandR in Xwayland is just an emulation, it doesn't actually change the resolution.
@@ -84,8 +92,19 @@ public final class X11GraphicsDevice extends GraphicsDevice
 
     public X11GraphicsDevice(int screennum) {
         this.screen = screennum;
-        this.scale = initScaleFactor();
+        int scaleFactor = initScaleFactor(-1);
+        synchronized (isScaleFactorDefault) {
+            isScaleFactorDefault.set(scaleFactor == -1);
+            this.scale = isScaleFactorDefault.get() ? 1 : scaleFactor;
+        }
         this.bounds = getBoundsImpl();
+    }
+
+    static {
+        xrmXftDpi = getXrmXftDpi(-1);
+        GDK_SCALE = (int)getGdkScale("GDK_SCALE", -1);
+        GDK_DPI_SCALE = getGdkScale("GDK_DPI_SCALE", -1);
+        GDK_SCALE_MULTIPLIER = GDK_SCALE != -1 ? GDK_SCALE * (GDK_DPI_SCALE != -1 ? GDK_DPI_SCALE : 1) : 1;
     }
 
     /**
@@ -118,12 +137,45 @@ public final class X11GraphicsDevice extends GraphicsDevice
         return TYPE_RASTER_SCREEN;
     }
 
-    public int scaleUp(int x) {
-        return Region.clipRound(x * (double)getScaleFactor());
+    public int scaleUp(int i) {
+        return Region.clipRound(i * (double)getScaleFactor());
     }
 
-    public int scaleDown(int x) {
-        return Region.clipRound(x / (double)getScaleFactor());
+    public int scaleDown(int i) {
+        return Region.clipRound(i / (double)getScaleFactor());
+    }
+
+    public Point scaleUp(int x, int y) {
+        double ls = getScaleFactor(), lx = (x - bounds.x) * ls, ly = (y - bounds.y) * ls;
+        return new Point(
+                Region.clipRound(bounds.x + lx),
+                Region.clipRound(bounds.y + ly));
+    }
+
+    public Point scaleUpChecked(int x, int y) {
+        double ls = getScaleFactor(), lx = (x - bounds.x) * ls, ly = (y - bounds.y) * ls;
+        if (lx >= 0 && ly >= 0 && lx <= bounds.width && ly <= bounds.height) {
+            return new Point(
+                    Region.clipRound(bounds.x + lx),
+                    Region.clipRound(bounds.y + ly));
+        } else return null;
+    }
+
+    public Point scaleDown(int x, int y) {
+        double lx = x - bounds.x, ly = y - bounds.y, ls = getScaleFactor();
+        return new Point(
+                Region.clipRound(bounds.x + lx / ls),
+                Region.clipRound(bounds.y + ly / ls));
+    }
+
+    public Point scaleDownChecked(int x, int y) {
+        double lx = x - bounds.x, ly = y - bounds.y;
+        if (lx >= 0 && ly >= 0 && lx <= bounds.width && ly <= bounds.height) {
+            double ls = getScaleFactor();
+            return new Point(
+                    Region.clipRound(bounds.x + lx / ls),
+                    Region.clipRound(bounds.y + ly / ls));
+        } else return null;
     }
 
     private Rectangle getBoundsImpl() {
@@ -143,8 +195,6 @@ public final class X11GraphicsDevice extends GraphicsDevice
         }
 
         if (getScaleFactor() != 1) {
-            rect.x = scaleDown(rect.x);
-            rect.y = scaleDown(rect.y);
             rect.width = scaleDown(rect.width);
             rect.height = scaleDown(rect.height);
         }
@@ -340,7 +390,9 @@ public final class X11GraphicsDevice extends GraphicsDevice
     private static native void configDisplayMode(int screen,
                                                  int width, int height,
                                                  int displayMode);
-    private static native double getNativeScaleFactor(int screen);
+    private static native double getNativeScaleFactor(int screen, double defValue);
+    private static native double getGdkScale(String name, double defValue);
+    private static native int getXrmXftDpi(int defValue);
     private native Rectangle pGetBounds(int screenNum);
 
     /**
@@ -450,10 +502,7 @@ public final class X11GraphicsDevice extends GraphicsDevice
 
     @Override
     public synchronized DisplayMode[] getDisplayModes() {
-        if (!isFullScreenSupported()
-                || ((X11GraphicsEnvironment) GraphicsEnvironment
-                            .getLocalGraphicsEnvironment()).runningXinerama()) {
-            // only the current mode will be returned
+        if (!isFullScreenSupported()) {
             return super.getDisplayModes();
         }
         ArrayList<DisplayMode> modes = new ArrayList<DisplayMode>();
@@ -547,7 +596,8 @@ public final class X11GraphicsDevice extends GraphicsDevice
      */
     @Override
     public synchronized void displayChanged() {
-        scale = initScaleFactor();
+        xrmXftDpi = getXrmXftDpi(-1);
+        scale = initScaleFactor(1);
         bounds = getBoundsImpl();
         insets = null;
         // On X11 the visuals do not change, and therefore we don't need
@@ -579,24 +629,66 @@ public final class X11GraphicsDevice extends GraphicsDevice
         return scale;
     }
 
-    public int getNativeScale() {
-        return (int)Math.round(getNativeScaleFactor(screen));
+    private double getNativeScale() {
+        isXrandrExtensionSupported();
+        return getNativeScaleFactor(screen, -1);
     }
 
-    private int initScaleFactor() {
+    public static void setXftDpi(int dpi) {
+        xftDpi = dpi;
+        boolean uiScaleEnabled = SunGraphicsEnvironment.isUIScaleEnabled(dpi);
+        double xftDpiScale = uiScaleEnabled ? xftDpi / 96.0 : 1.0;
+        for (GraphicsDevice gd : GraphicsEnvironment.getLocalGraphicsEnvironment().getScreenDevices()) {
+            X11GraphicsDevice x11gd = (X11GraphicsDevice)gd;
+            synchronized (x11gd.isScaleFactorDefault) {
+                if (x11gd.isScaleFactorDefault.get() || !uiScaleEnabled) {
+                    x11gd.scale = (int)Math.round(xftDpiScale * (uiScaleEnabled ? GDK_SCALE_MULTIPLIER : 1));
+                    x11gd.isScaleFactorDefault.set(false);
+                }
+            }
+        }
+    }
 
-        if (SunGraphicsEnvironment.isUIScaleEnabled()) {
-
+    private int initScaleFactor(int defValue) {
+        boolean uiScaleEnabled = SunGraphicsEnvironment.isUIScaleEnabled();
+        if (uiScaleEnabled) {
             double debugScale = SunGraphicsEnvironment.getDebugScale();
 
             if (debugScale >= 1) {
                 return (int) debugScale;
             }
-            int nativeScale = getNativeScale();
-            return nativeScale >= 1 ? nativeScale : 1;
+            double gdkScaleMult = uiScaleEnabled ? GDK_SCALE_MULTIPLIER : 1;
+            double nativeScale = getNativeScale();
+            if (nativeScale > 0) {
+                return (int)Math.round(nativeScale * gdkScaleMult);
+            }
+            if (xrmXftDpi > 0) {
+                return (int)Math.round((xrmXftDpi / 96.0) * gdkScaleMult);
+            }
+            if (xftDpi > 0) {
+                return (int)Math.round((xftDpi / 96.0) * gdkScaleMult);
+            }
         }
+        return defValue;
+    }
 
-        return 1;
+    /**
+     * Used externally for diagnostic purpose.
+     */
+    public String[][] getDpiInfo() {
+        int dpi = xrmXftDpi != -1 ? xrmXftDpi : xftDpi;
+        String xftDpiStr = dpi != -1 ? String.valueOf(dpi) : "undefined";
+        double gsettingsScale = getNativeScaleFactor(screen, -1);
+        String gsettingsScaleStr = gsettingsScale != -1 ? String.valueOf(gsettingsScale) : "undefined";
+        String gdkScaleStr = GDK_SCALE != -1 ? String.valueOf(GDK_SCALE) : "undefined";
+        String gdkDpiScaleStr = GDK_DPI_SCALE != -1 ? String.valueOf(GDK_DPI_SCALE) : "undefined";
+
+        return new String[][] {
+                {"Xft.DPI", xftDpiStr, "Font DPI (X resources value)"},
+                {"GSettings scale factor", gsettingsScaleStr, "http://wiki.archlinux.org/index.php/HiDPI"},
+                {"GDK_SCALE", gdkScaleStr, "http://developer.gnome.org/gtk3/stable/gtk-x11.html"},
+                {"GDK_DPI_SCALE", gdkDpiScaleStr, "http://developer.gnome.org/gtk3/stable/gtk-x11.html"}
+        };
     }
 
     /**

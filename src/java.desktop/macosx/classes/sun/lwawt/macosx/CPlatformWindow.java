@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2011, 2024, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2011–2026, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -30,11 +30,15 @@ import java.awt.Component;
 import java.awt.DefaultKeyboardFocusManager;
 import java.awt.Dialog;
 import java.awt.Dialog.ModalityType;
+import java.awt.EventQueue;
 import java.awt.Font;
 import java.awt.FontMetrics;
 import java.awt.Frame;
+import java.awt.GraphicsConfiguration;
 import java.awt.GraphicsDevice;
+import java.awt.GraphicsEnvironment;
 import java.awt.Insets;
+import java.awt.KeyboardFocusManager;
 import java.awt.MenuBar;
 import java.awt.Point;
 import java.awt.Rectangle;
@@ -42,14 +46,16 @@ import java.awt.Toolkit;
 import java.awt.Window;
 import java.awt.event.FocusEvent;
 import java.awt.event.WindowEvent;
-import java.awt.event.WindowStateListener;
+import java.awt.peer.ComponentPeer;
 import java.beans.PropertyChangeEvent;
 import java.beans.PropertyChangeListener;
 import java.lang.reflect.InvocationTargetException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -59,21 +65,27 @@ import javax.swing.SwingUtilities;
 
 import com.apple.laf.ClientPropertyApplicator;
 import com.apple.laf.ClientPropertyApplicator.Property;
+import com.jetbrains.exported.JBRApi;
 import sun.awt.AWTAccessor;
 import sun.awt.AWTAccessor.ComponentAccessor;
 import sun.awt.AWTAccessor.WindowAccessor;
+import sun.awt.AWTThreading;
+import sun.awt.CGraphicsDevice;
+import sun.java2d.SunGraphicsEnvironment;
 import sun.java2d.SurfaceData;
 import sun.lwawt.LWKeyboardFocusManagerPeer;
 import sun.lwawt.LWLightweightFramePeer;
 import sun.lwawt.LWToolkit;
 import sun.lwawt.LWWindowPeer;
 import sun.lwawt.LWWindowPeer.PeerType;
+import sun.lwawt.LWWindowPeerAPI;
 import sun.lwawt.PlatformWindow;
 import sun.util.logging.PlatformLogger;
 
 public class CPlatformWindow extends CFRetainedResource implements PlatformWindow {
     private native long nativeCreateNSWindow(long nsViewPtr,long ownerPtr, long styleBits, double x, double y, double w, double h);
     private static native void nativeSetNSWindowStyleBits(long nsWindowPtr, int mask, int data);
+    private static native void nativeSetNSWindowAppearance(long nsWindowPtr, String appearanceName);
     private static native void nativeSetNSWindowMenuBar(long nsWindowPtr, long menuBarPtr);
     private static native Insets nativeGetNSWindowInsets(long nsWindowPtr);
     private static native void nativeSetNSWindowBounds(long nsWindowPtr, double x, double y, double w, double h);
@@ -82,7 +94,8 @@ public class CPlatformWindow extends CFRetainedResource implements PlatformWindo
             double x, double y, double w, double h);
     private static native void nativeSetNSWindowMinMax(long nsWindowPtr, double minW, double minH, double maxW, double maxH);
     private static native void nativePushNSWindowToBack(long nsWindowPtr);
-    private static native void nativePushNSWindowToFront(long nsWindowPtr);
+    private static native void nativePushNSWindowToFront(long nsWindowPtr, boolean wait);
+    private static native void nativeHideWindow(long nsWindowPtr, boolean wait);
     private static native void nativeSetNSWindowTitle(long nsWindowPtr, String title);
     private static native void nativeRevalidateNSWindowShadow(long nsWindowPtr);
     private static native void nativeSetNSWindowMinimizedIcon(long nsWindowPtr, long nsImage);
@@ -95,6 +108,11 @@ public class CPlatformWindow extends CFRetainedResource implements PlatformWindo
     private static native void nativeEnterFullScreenMode(long nsWindowPtr);
     private static native void nativeExitFullScreenMode(long nsWindowPtr);
     static native CPlatformWindow nativeGetTopmostPlatformWindowUnderMouse();
+    private static native void nativeRaiseLevel(long nsWindowPtr, boolean popup, boolean onlyIfParentIsActive);
+    private static native boolean nativeDelayShowing(long nsWindowPtr);
+    private static native void nativeUpdateCustomTitleBar(long nsWindowPtr);
+    private static native void nativeCallDeliverMoveResizeEvent(long nsWindowPtr);
+    private static native void nativeSetRoundedCorners(long nsWindowPrt, float radius, int borderWidth, int borderColor);
 
     // Logger to report issues happened during execution but that do not affect functionality
     private static final PlatformLogger logger = PlatformLogger.getLogger("sun.lwawt.macosx.CPlatformWindow");
@@ -126,6 +144,8 @@ public class CPlatformWindow extends CFRetainedResource implements PlatformWindo
     public static final String WINDOW_FULL_CONTENT = "apple.awt.fullWindowContent";
     public static final String WINDOW_TRANSPARENT_TITLE_BAR = "apple.awt.transparentTitleBar";
     public static final String WINDOW_TITLE_VISIBLE = "apple.awt.windowTitleVisible";
+    public static final String WINDOW_APPEARANCE = "apple.awt.windowAppearance";
+    public static final String WINDOW_CORNER_RADIUS = "apple.awt.windowCornerRadius";
 
     // This system property is named as jdk.* because it is not specific to AWT
     // and it is also used in JavaFX
@@ -266,6 +286,18 @@ public class CPlatformWindow extends CFRetainedResource implements PlatformWindo
             public void applyProperty(final CPlatformWindow c, final Object value) {
                 c.setStyleBits(TITLE_VISIBLE, value == null ? true : Boolean.parseBoolean(value.toString()));
             }
+        },
+        new Property<CPlatformWindow>(WINDOW_APPEARANCE) {
+            public void applyProperty(final CPlatformWindow c, final Object value) {
+                if (value != null && (value instanceof String)) {
+                    c.execute(ptr -> nativeSetNSWindowAppearance(ptr, (String) value));
+                }
+            }
+        },
+        new Property<CPlatformWindow>(WINDOW_CORNER_RADIUS) {
+            public void applyProperty(final CPlatformWindow c, final Object value) {
+                c.setRoundedCorners(value);
+            }
         }
     }) {
         public CPlatformWindow convertJComponentToTarget(final JRootPane p) {
@@ -324,8 +356,8 @@ public class CPlatformWindow extends CFRetainedResource implements PlatformWindo
      * related resources).
      */
     @Override // PlatformWindow
-    public void initialize(Window _target, LWWindowPeer _peer, PlatformWindow _owner) {
-        initializeBase(_target, _peer, _owner);
+    public void initialize(Window _target, LWWindowPeerAPI _peer, PlatformWindow _owner) {
+        initializeBase(_target, (LWWindowPeer) _peer, _owner);
 
         final int styleBits = getInitialStyleBits();
 
@@ -338,7 +370,7 @@ public class CPlatformWindow extends CFRetainedResource implements PlatformWindo
             // so we need to set a stub location to force an initial move/resize. Real bounds would be set later.
             bounds = new Rectangle(0, 0, 1, 1);
         } else {
-            bounds = _peer.constrainBounds(_target.getBounds());
+            bounds = peer.constrainBounds(_target.getBounds());
         }
         AtomicLong ref = new AtomicLong();
         contentView.execute(viewPtr -> {
@@ -346,17 +378,32 @@ public class CPlatformWindow extends CFRetainedResource implements PlatformWindo
 
             if (owner != null) {
                 hasOwnerPtr = 0L != owner.executeGet(ownerPtr -> {
-                    ref.set(nativeCreateNSWindow(viewPtr, ownerPtr, styleBits,
-                                                    bounds.x, bounds.y,
-                                                    bounds.width, bounds.height));
+                    if (logger.isLoggable(PlatformLogger.Level.FINE)) {
+                        logger.fine("createNSWindow: owner=" + Long.toHexString(ownerPtr)
+                                + ", styleBits=" + Integer.toHexString(styleBits)
+                                + ", bounds=" + bounds);
+                    }
+                    long windowPtr = createNSWindow(viewPtr, ownerPtr, styleBits,
+                            bounds.x, bounds.y, bounds.width, bounds.height);
+                    if (logger.isLoggable(PlatformLogger.Level.FINE)) {
+                        logger.fine("window created: " + Long.toHexString(windowPtr));
+                    }
+                    ref.set(windowPtr);
                     return 1;
                 });
             }
 
             if (!hasOwnerPtr) {
-                ref.set(nativeCreateNSWindow(viewPtr, 0,
-                                             styleBits, bounds.x, bounds.y,
-                                             bounds.width, bounds.height));
+                if (logger.isLoggable(PlatformLogger.Level.FINE)) {
+                    logger.fine("createNSWindow: styleBits=" + Integer.toHexString(styleBits)
+                            + ", bounds=" + bounds);
+                }
+                long windowPtr = createNSWindow(viewPtr, 0, styleBits,
+                        bounds.x, bounds.y, bounds.width, bounds.height);
+                if (logger.isLoggable(PlatformLogger.Level.FINE)) {
+                    logger.fine("window created: " + Long.toHexString(windowPtr));
+                }
+                ref.set(windowPtr);
             }
         });
         setPtr(ref.get());
@@ -393,18 +440,15 @@ public class CPlatformWindow extends CFRetainedResource implements PlatformWindo
 
     protected int getInitialStyleBits() {
         // defaults style bits
-        int styleBits = DECORATED | HAS_SHADOW | CLOSEABLE | MINIMIZABLE | ZOOMABLE | RESIZABLE | TITLE_VISIBLE;
+        int styleBits = DECORATED | HAS_SHADOW | CLOSEABLE | ZOOMABLE | RESIZABLE | TITLE_VISIBLE;
 
-        if (isNativelyFocusableWindow()) {
-            styleBits = SET(styleBits, SHOULD_BECOME_KEY, true);
-            styleBits = SET(styleBits, SHOULD_BECOME_MAIN, true);
-        }
+        styleBits |= getFocusableStyleBits();
 
         final boolean isFrame = (target instanceof Frame);
         final boolean isDialog = (target instanceof Dialog);
         final boolean isPopup = (target.getType() == Window.Type.POPUP);
-        if (isDialog) {
-            styleBits = SET(styleBits, MINIMIZABLE, false);
+        if (isFrame) {
+            styleBits = SET(styleBits, MINIMIZABLE, true);
         }
 
         // Either java.awt.Frame or java.awt.Dialog can be undecorated, however java.awt.Window always is undecorated.
@@ -532,9 +576,19 @@ public class CPlatformWindow extends CFRetainedResource implements PlatformWindo
         return styleBits;
     }
 
-    // this is the counter-point to -[CWindow _nativeSetStyleBit:]
     private void setStyleBits(final int mask, final boolean value) {
-        execute(ptr -> nativeSetNSWindowStyleBits(ptr, mask, value ? mask : 0));
+        setStyleBits(mask, value ? mask : 0);
+    }
+
+    // this is the counter-point to -[CWindow _nativeSetStyleBit:]
+    private void setStyleBits(final int mask, final int value) {
+        execute(ptr -> {
+            if (logger.isLoggable(PlatformLogger.Level.FINE)) {
+                logger.fine("nativeSetNSWindowStyleBits: window=" + Long.toHexString(ptr)
+                        + ", mask=" + Integer.toHexString(mask) + ", value=" + Integer.toHexString(value));
+            }
+            nativeSetNSWindowStyleBits(ptr, mask, value);
+        });
     }
 
     private native void _toggleFullScreenMode(final long model);
@@ -564,8 +618,8 @@ public class CPlatformWindow extends CFRetainedResource implements PlatformWindo
 
     @Override // PlatformWindow
     public FontMetrics getFontMetrics(Font f) {
-        // TODO: not implemented
-        (new RuntimeException("unimplemented")).printStackTrace();
+        logger.severe("CPlatformWindow.getFontMetrics: exception occurred: ",
+                new RuntimeException("unimplemented"));
         return null;
     }
 
@@ -599,6 +653,18 @@ public class CPlatformWindow extends CFRetainedResource implements PlatformWindo
         return contentView.replaceSurfaceData();
     }
 
+    public void displayChanged(boolean profileOnly) {
+        if (logger.isLoggable(PlatformLogger.Level.FINE)) {
+            logger.fine(profileOnly ? "DISPLAY_PROFILE_CHANGED" : "DISPLAY_CHANGED");
+        }
+
+        if (peer != null && !profileOnly) {
+            EventQueue.invokeLater(
+                    () -> ((SunGraphicsEnvironment) GraphicsEnvironment.
+                            getLocalGraphicsEnvironment()).displayChanged());
+        }
+    }
+
     @Override // PlatformWindow
     public void setBounds(int x, int y, int w, int h) {
         execute(ptr -> nativeSetNSWindowBounds(ptr, x, y, w, h));
@@ -606,6 +672,17 @@ public class CPlatformWindow extends CFRetainedResource implements PlatformWindo
 
     public void setMaximizedBounds(int x, int y, int w, int h) {
         execute(ptr -> nativeSetNSWindowStandardFrame(ptr, x, y, w, h));
+    }
+
+    @Override
+    public Rectangle getDefaultMaximizedBounds(GraphicsConfiguration config) {
+        Insets screenInsets = ((CGraphicsDevice) config.getDevice()).getScreenInsets();
+        Rectangle gcBounds = config.getBounds();
+        return new Rectangle(
+                gcBounds.x + screenInsets.left,
+                gcBounds.y + screenInsets.top,
+                gcBounds.width - screenInsets.left - screenInsets.right,
+                gcBounds.height - screenInsets.top - screenInsets.bottom);
     }
 
     private boolean isMaximized() {
@@ -651,6 +728,16 @@ public class CPlatformWindow extends CFRetainedResource implements PlatformWindo
         return this.visible;
     }
 
+    private static LWWindowPeerAPI getBlockerFor(Window window) {
+        if (window != null) {
+            ComponentPeer peer = AWTAccessor.getComponentAccessor().getPeer(window);
+            if (peer instanceof LWWindowPeer) {
+                return ((LWWindowPeer)peer).getBlocker();
+            }
+        }
+        return null;
+    }
+
     @Override // PlatformWindow
     public void setVisible(boolean visible) {
         // Configure stuff
@@ -665,15 +752,6 @@ public class CPlatformWindow extends CFRetainedResource implements PlatformWindo
 
         // Manage the extended state when showing
         if (visible) {
-                /* Frame or Dialog should be set property WINDOW_FULLSCREENABLE to true if the
-                Frame or Dialog is resizable.
-                */
-            final boolean resizable = (target instanceof Frame) ? ((Frame)target).isResizable() :
-                    ((target instanceof Dialog) ? ((Dialog)target).isResizable() : false);
-            if (resizable) {
-                setCanFullscreen(true);
-            }
-
             // Apply the extended state as expected in shared code
             if (target instanceof Frame) {
                 if (!wasMaximized && isMaximized()) {
@@ -701,52 +779,58 @@ public class CPlatformWindow extends CFRetainedResource implements PlatformWindo
             }
         }
 
-        // Actually show or hide the window
-        LWWindowPeer blocker = (peer == null)? null : peer.getBlocker();
-        if (blocker == null || !visible) {
-            // If it ain't blocked, or is being hidden, go regular way
-            if (visible) {
-                contentView.execute(viewPtr -> {
-                    execute(ptr -> CWrapper.NSWindow.makeFirstResponder(ptr,
-                                                                        viewPtr));
-                });
+        this.visible = visible;
 
-                boolean isPopup = (target.getType() == Window.Type.POPUP);
-                execute(ptr -> {
-                    if (isPopup) {
-                        // Popups in applets don't activate applet's process
+        // Actually show or hide the window
+        LWWindowPeerAPI blocker = (peer == null)? null : peer.getBlocker();
+        if (!visible) {
+            execute(ptr -> AWTThreading.executeWaitToolkit(wait -> nativeHideWindow(ptr, wait)));
+        } else if (delayShowing()) {
+            if (blocker == null) {
+                Window focusedWindow = KeyboardFocusManager.getCurrentKeyboardFocusManager().getFocusedWindow();
+                LWWindowPeerAPI focusedWindowBlocker = getBlockerFor(focusedWindow);
+                if (focusedWindowBlocker == peer) {
+                    // try to switch to target space if we're adding a modal dialog
+                    // that would block currently focused window
+                    owner.execute(CWrapper.NSWindow::orderFront);
+                }
+            }
+        } else if (blocker == null) {
+            // If it ain't blocked, or is being hidden, go regular way
+            contentView.execute(viewPtr -> {
+                execute(ptr -> CWrapper.NSWindow.makeFirstResponder(ptr,
+                                                                    viewPtr));
+            });
+
+            boolean isPopup = (target.getType() == Window.Type.POPUP);
+            execute(ptr -> {
+                if (isPopup) {
+                    // Popups in applets don't activate applet's process
                         CWrapper.NSWindow.orderFrontRegardless(ptr);
                     } else {
                         CWrapper.NSWindow.orderFront(ptr);
                     }
 
-                    boolean isKeyWindow = CWrapper.NSWindow.isKeyWindow(ptr);
-                    if (!isKeyWindow) {
-                        CWrapper.NSWindow.makeKeyWindow(ptr);
-                    }
+                boolean isKeyWindow = CWrapper.NSWindow.isKeyWindow(ptr);
+                if (!isKeyWindow) {
+                    logger.fine("setVisible: makeKeyWindow");
+                    CWrapper.NSWindow.makeKeyWindow(ptr);
+                }
 
-                    if (owner != null
-                            && owner.getPeer() instanceof LWLightweightFramePeer) {
-                        LWLightweightFramePeer peer =
-                                (LWLightweightFramePeer) owner.getPeer();
+                if (owner != null
+                        && owner.getPeer() instanceof LWLightweightFramePeer) {
+                    LWLightweightFramePeer peer =
+                            (LWLightweightFramePeer) owner.getPeer();
 
-                        long ownerWindowPtr = peer.getOverriddenWindowHandle();
-                        if (ownerWindowPtr != 0) {
-                            //Place window above JavaFX stage
-                            CWrapper.NSWindow.addChildWindow(
-                                    ownerWindowPtr, ptr,
-                                    CWrapper.NSWindow.NSWindowAbove);
-                        }
+                    long ownerWindowPtr = peer.getOverriddenWindowHandle();
+                    if (ownerWindowPtr != 0) {
+                        //Place window above JavaFX stage
+                        CWrapper.NSWindow.addChildWindow(
+                                ownerWindowPtr, ptr,
+                                CWrapper.NSWindow.NSWindowAbove);
                     }
-                });
-            } else {
-                execute(ptr->{
-                    // immediately hide the window
-                    CWrapper.NSWindow.orderOut(ptr);
-                    // process the close
-                    CWrapper.NSWindow.close(ptr);
-                });
-            }
+                }
+            });
         } else {
             // otherwise, put it in a proper z-order
             CPlatformWindow bw
@@ -759,7 +843,19 @@ public class CPlatformWindow extends CFRetainedResource implements PlatformWindo
                 });
             });
         }
-        this.visible = visible;
+
+        // Manage the extended state when showing
+        if (visible) {
+            /* Frame or Dialog should be set property WINDOW_FULLSCREENABLE to true if the
+            Frame or Dialog is resizable.
+            */
+            final boolean resizable = (target instanceof Frame) ? ((Frame)target).isResizable() :
+                    ((target instanceof Dialog) ? ((Dialog)target).isResizable() : false);
+            if (resizable) {
+                // after NSWindow.order...
+                setCanFullscreen(true);
+            }
+        }
 
         nativeSynthesizeMouseEnteredExitedEvents();
 
@@ -769,7 +865,7 @@ public class CPlatformWindow extends CFRetainedResource implements PlatformWindo
         // Manage parent-child relationship when showing
         final ComponentAccessor acc = AWTAccessor.getComponentAccessor();
 
-        if (visible) {
+        if (visible && !delayShowing()) {
             // Order myself above my parent
             if (owner != null && owner.isVisible()) {
                 owner.execute(ownerPtr -> {
@@ -801,7 +897,10 @@ public class CPlatformWindow extends CFRetainedResource implements PlatformWindo
         // Deal with the blocker of the window being shown
         if (blocker != null && visible) {
             // Make sure the blocker is above its siblings
-            ((CPlatformWindow)blocker.getPlatformWindow()).orderAboveSiblings();
+            CPlatformWindow blockerWindow = (CPlatformWindow) blocker.getPlatformWindow();
+            if (!blockerWindow.delayShowing()) {
+                blockerWindow.orderAboveSiblings();
+            }
         }
     }
 
@@ -836,6 +935,7 @@ public class CPlatformWindow extends CFRetainedResource implements PlatformWindo
 
     @Override  // PlatformWindow
     public void toFront() {
+        if (delayShowing()) return;
         LWCToolkit lwcToolkit = (LWCToolkit) Toolkit.getDefaultToolkit();
         Window w = DefaultKeyboardFocusManager.getCurrentKeyboardFocusManager().getActiveWindow();
         final ComponentAccessor acc = AWTAccessor.getComponentAccessor();
@@ -845,7 +945,7 @@ public class CPlatformWindow extends CFRetainedResource implements PlatformWindo
             lwcToolkit.activateApplicationIgnoringOtherApps();
         }
         updateFocusabilityForAutoRequestFocus(false);
-        execute(CPlatformWindow::nativePushNSWindowToFront);
+        execute(ptr -> AWTThreading.executeWaitToolkit(wait -> nativePushNSWindowToFront(ptr, wait)));
         updateFocusabilityForAutoRequestFocus(true);
     }
 
@@ -889,6 +989,7 @@ public class CPlatformWindow extends CFRetainedResource implements PlatformWindo
 
     @Override
     public boolean requestWindowFocus() {
+        if (delayShowing()) return false;
         execute(ptr -> {
             if (CWrapper.NSWindow.canBecomeMainWindow(ptr)) {
                 CWrapper.NSWindow.makeMainWindow(ptr);
@@ -907,10 +1008,28 @@ public class CPlatformWindow extends CFRetainedResource implements PlatformWindo
         return ref.get();
     }
 
+    private boolean isTabbedWindow() {
+        AtomicBoolean ref = new AtomicBoolean();
+        execute(ptr -> {
+            ref.set(CWrapper.NSWindow.isTabbedWindow(ptr));
+        });
+        return ref.get();
+    }
+
+    // We want a window to be always shown at the same space as its owning window.
+    // But macOS doesn't have an API to control the target space for a window -
+    // it's always shown at the active space. So if the target space isn't active now,
+    // the only way to achieve our goal seems to be delaying the appearance of the
+    // window till the target space becomes active.
+    private boolean delayShowing() {
+        AtomicBoolean ref = new AtomicBoolean(false);
+        execute(ptr -> ref.set(nativeDelayShowing(ptr)));
+        return ref.get();
+    }
+
     @Override
     public void updateFocusableWindowState() {
-        final boolean isFocusable = isNativelyFocusableWindow();
-        setStyleBits(SHOULD_BECOME_KEY | SHOULD_BECOME_MAIN, isFocusable); // set both bits at once
+        setStyleBits(SHOULD_BECOME_KEY | SHOULD_BECOME_MAIN, getFocusableStyleBits()); // set both bits at once
     }
 
     @Override
@@ -962,33 +1081,6 @@ public class CPlatformWindow extends CFRetainedResource implements PlatformWindo
         return isFullScreenMode;
     }
 
-    private void waitForWindowState(int state) {
-        if (peer.getState() == state) {
-            return;
-        }
-
-        Object lock = new Object();
-        WindowStateListener wsl = new WindowStateListener() {
-            public void windowStateChanged(WindowEvent e) {
-                synchronized (lock) {
-                    if (e.getNewState() == state) {
-                        lock.notifyAll();
-                    }
-                }
-            }
-        };
-
-        target.addWindowStateListener(wsl);
-        if (peer.getState() != state) {
-            synchronized (lock) {
-                try {
-                    lock.wait();
-                } catch (InterruptedException ie) {}
-            }
-        }
-        target.removeWindowStateListener(wsl);
-    }
-
     @Override
     public void setWindowState(int windowState) {
         if (peer == null || !peer.isVisible()) {
@@ -1010,7 +1102,6 @@ public class CPlatformWindow extends CFRetainedResource implements PlatformWindo
                     // let's return into the normal states first
                     // the zoom call toggles between the normal and the max states
                     unmaximize();
-                    waitForWindowState(Frame.NORMAL);
                 }
                 execute(CWrapper.NSWindow::miniaturize);
                 break;
@@ -1018,7 +1109,6 @@ public class CPlatformWindow extends CFRetainedResource implements PlatformWindo
                 if (prevWindowState == Frame.ICONIFIED) {
                     // let's return into the normal states first
                     execute(CWrapper.NSWindow::deminiaturize);
-                    waitForWindowState(Frame.NORMAL);
                 }
                 maximize();
                 break;
@@ -1051,13 +1141,17 @@ public class CPlatformWindow extends CFRetainedResource implements PlatformWindo
             execute(ptr -> nativeSynthesizeMouseEnteredExitedEvents(ptr, CocoaConstants.NSEventTypeMouseExited));
         }
 
-        execute(ptr -> nativeSetEnabled(ptr, !blocked));
+        execute(ptr -> {
+            if (logger.isLoggable(PlatformLogger.Level.FINE)) {
+                logger.fine("nativeSetEnabled: window=" + Long.toHexString(ptr) + ", enabled=" + !blocked);
+            }
+            nativeSetEnabled(ptr, !blocked);
+        });
 
         Window currFocus = LWKeyboardFocusManagerPeer.getInstance().getCurrentFocusedWindow();
         if (!blocked && (target == currFocus)) {
             requestWindowFocus();
         }
-        checkBlockingAndOrder();
     }
 
     public final void invalidateShadow() {
@@ -1105,19 +1199,185 @@ public class CPlatformWindow extends CFRetainedResource implements PlatformWindo
         return contentView.getWindowLayerPtr();
     }
 
-    void flushBuffers() {
-        if (isVisible() && !nativeBounds.isEmpty() && !isFullScreenMode) {
-            try {
-                LWCToolkit.invokeAndWait(new Runnable() {
-                    @Override
-                    public void run() {
-                        //Posting an empty to flush the EventQueue without blocking the main thread
-                    }
-                }, target);
-            } catch (InvocationTargetException e) {
-                e.printStackTrace();
+    private final static int INVOKE_LATER_DISABLED = 0;
+    private final static int INVOKE_LATER_AUTO     = 1;
+    private final static int INVOKE_LATER_ENABLED  = 2;
+
+    private final static int INVOKE_LATER_FLUSH_BUFFERS = getInvokeLaterMode();
+
+    private static int getInvokeLaterMode() {
+        final String invokeLaterKey = "awt.mac.flushBuffers.invokeLater";
+        final String invokeLaterArg = System.getProperty(invokeLaterKey);
+        final int result;
+        if (invokeLaterArg == null) {
+            // default = 'false':
+            result = INVOKE_LATER_DISABLED;
+        } else {
+            switch (invokeLaterArg.toLowerCase()) {
+                default:
+                case "auto":
+                    result = INVOKE_LATER_AUTO;
+                    break;
+                case "false":
+                    result = INVOKE_LATER_DISABLED;
+                    break;
+                case "true":
+                    result = INVOKE_LATER_ENABLED;
+                    break;
+            }
+            logger.info("CPlatformWindow: property \"{0}={1}\", using invokeLater={2}.",
+                    invokeLaterKey, invokeLaterArg,
+                    (result == INVOKE_LATER_DISABLED) ? "false"
+                    : ((result == INVOKE_LATER_AUTO) ? "auto" : "true"));
+        }
+        return result;
+    }
+
+    private final static long NANOS_PER_SEC = 1000000000L;
+    /* 10s period arround reference times (sleep/wake-up...)
+     * to ensure all displays are awaken properly */
+    private final static long STATE_CHANGE_PERIOD = 10L * NANOS_PER_SEC;
+
+    private final AtomicBoolean mirroringState = new AtomicBoolean(false);
+    /** per window timestamp of disabling mirroring */
+    private final AtomicLong mirroringDisablingTime = new AtomicLong(0L);
+
+    // Specific class needed to get obvious stack traces:
+    private final static class EmptyRunnable implements Runnable {
+
+        private final String identifier;
+
+        EmptyRunnable(final String identifier) {
+            this.identifier = identifier;
+        }
+
+        @Override
+        public void run() {
+            // Posting an empty to flush the EventQueue without blocking the main thread
+            if (logger.isLoggable(PlatformLogger.Level.FINE)) {
+                logger.fine("CPlatformWindow.flushBuffers: run() invoked on target: {0}", identifier);
             }
         }
+    };
+
+    void flushBuffers() {
+        // Only 1 usage by deliverMoveResizeEvent():
+        //                          System-dependent appearance optimization.
+        //                          May be blocking so postpone this event processing:
+
+        // Test only to validate LWCToolkit self-defense against freezes:
+        final boolean checkLWCToolkitBlockingMainGuard = false;
+
+        if (!checkLWCToolkitBlockingMainGuard && LWCToolkit.isBlockingMainThread()) {
+            logger.fine("Blocked main thread, skip flushBuffers().");
+            return;
+        }
+
+        if (isVisible() && !nativeBounds.isEmpty() && !isFullScreenMode) {
+            // use the system property 'awt.mac.flushBuffers.invokeLater' to true/auto (default: auto)
+            // to avoid deadlocks caused by the LWCToolkit.invokeAndWait() call below:
+            boolean useInvokeLater;
+
+            switch (INVOKE_LATER_FLUSH_BUFFERS) {
+                case INVOKE_LATER_DISABLED:
+                    useInvokeLater = false;
+                    break;
+                default:
+                case INVOKE_LATER_AUTO:
+                    useInvokeLater = false;
+
+                    // JBR-5497: force using invokeLater() when computer returns from sleep or displayChanged()
+                    // (mirroring case especially) to avoid deadlocks until solved definitely:
+                    boolean mirroring = false;
+                    if (peer != null) {
+                        final GraphicsDevice device = peer.getGraphicsConfiguration().getDevice();
+                        if (device instanceof CGraphicsDevice) {
+                            // JBR-5497: avoid deadlock in mirroring mode (laptop + external screen):
+                            // Note: the CGraphicsDevice instance will be recreated when mirroring is enabled/disabled.
+                            mirroring = ((CGraphicsDevice)device).isMirroring();
+                            if (logger.isLoggable(PlatformLogger.Level.FINE)) {
+                                logger.fine("CPlatformWindow.flushBuffers[auto]: CGraphicsDevice.isMirroring = {0}",
+                                        mirroring);
+                            }
+                        }
+                    }
+                    if (mirroring) {
+                        mirroringState.set(true);
+                    } else if (mirroringState.get()) {
+                        // mirroringState trigger enabled but mirroring=false:
+                        // keep mirroring enabled for some time (STATE_CHANGE_PERIOD):
+                        mirroring = true;
+                        final long now = System.nanoTime(); // timestamp
+
+                        // should disable mirroring now ? check timestamp:
+                        final long lastTime = mirroringDisablingTime.get();
+                        final long delta;
+                        if (lastTime == 0L) {
+                            delta = 0L;
+                            // unset: set timestamp of disabling mirroring:
+                            mirroringDisablingTime.set(now);
+                        } else {
+                            delta = Math.abs(now - lastTime);
+                            if (delta > STATE_CHANGE_PERIOD) {
+                                // disable mirroring as period is elapsed:
+                                mirroring = false;
+                                mirroringState.set(false);
+                                // reset timestamp:
+                                mirroringDisablingTime.set(0L);
+                            }
+                        }
+                        if (logger.isLoggable(PlatformLogger.Level.FINE)) {
+                            logger.fine("CPlatformWindow.flushBuffers[auto]: mirroring = {0} (mirroring = {1} delta = {2} ms)",
+                                    mirroring, mirroringState.get(), delta * 1e-6);
+                        }
+                    }
+                    useInvokeLater = mirroring;
+                    break;
+                case INVOKE_LATER_ENABLED:
+                    useInvokeLater = true;
+                    break;
+            }
+            try {
+                final String identifier = logger.isLoggable(PlatformLogger.Level.FINE) ? getIdentifier(target) : null;
+                final EmptyRunnable emptyTask = new EmptyRunnable(identifier);
+
+                // check invokeAndWait: KO (operations require AWTLock and main thread)
+                // => use invokeLater as it is an empty event to force refresh
+                if (useInvokeLater) {
+                    LWCToolkit.invokeLater(emptyTask, target);
+                } else {
+                    /* Ensure >3000ms = 3.666ms timeout to avoid any deadlock among
+                     * appkit, EDT, Flusher & a11y threads, locks
+                     * and various synchronization patterns... */
+                    final double timeoutSeconds = 3.666; // seconds
+
+                    if (logger.isLoggable(PlatformLogger.Level.FINE)) {
+                        logger.fine("CPlatformWindow.flushBuffers: enter " +
+                                        "LWCToolkit.invokeAndWait(emptyTask) on target = {0}", identifier);
+                    }
+
+                    LWCToolkit.invokeAndWait(emptyTask, target, timeoutSeconds);
+
+                    if (logger.isLoggable(PlatformLogger.Level.FINE)) {
+                        logger.fine("CPlatformWindow.flushBuffers: exit  " +
+                                        "LWCToolkit.invokeAndWait(emptyTask) on target = {0}", identifier);
+                    }
+                }
+            } catch (InvocationTargetException ite) {
+                if (logger.isLoggable(PlatformLogger.Level.FINE)) {
+                    logger.fine("CPlatformWindow.flushBuffers: timeout or LWCToolkit.invoke failure: ", ite);
+                }
+            }
+        }
+    }
+
+    private static String getIdentifier(Window t) {
+        if (t == null) {
+            return "null";
+        }
+        return t.getClass().getName()
+                + "['" + Objects.toString(t.getName(), "")
+                + "' @" + Integer.toHexString(System.identityHashCode(t)) + ']';
     }
 
     /**
@@ -1137,18 +1397,26 @@ public class CPlatformWindow extends CFRetainedResource implements PlatformWindo
      * Callbacks from the AWTWindow and AWTView objc classes.
      *************************************************************/
     private void deliverWindowFocusEvent(boolean gained, CPlatformWindow opposite){
-        // Fix for 7150349: ignore "gained" notifications when the app is inactive.
-        if (gained && !((LWCToolkit)Toolkit.getDefaultToolkit()).isApplicationActive()) {
-            focusLogger.fine("the app is inactive, so the notification is ignored");
-            return;
-        }
-
         LWWindowPeer oppositePeer = (opposite == null)? null : opposite.getPeer();
         responder.handleWindowFocusEvent(gained, oppositePeer);
     }
 
+    /* useless ? */
+    public void doDeliverMoveResizeEvent() {
+        if (logger.isLoggable(PlatformLogger.Level.FINE)) {
+            logger.fine("CPlatformWindow.doDeliverMoveResizeEvent() called by {0}",
+                    Thread.currentThread());
+        }
+        execute(ptr -> nativeCallDeliverMoveResizeEvent(ptr));
+    }
+
+    /* native call by AWTWindow._deliverMoveResizeEvent() */
     protected void deliverMoveResizeEvent(int x, int y, int width, int height,
                                         boolean byUser) {
+
+        /* Test only to generate more appkit freezes */
+        final boolean bypassToHaveMoreFreezes = false;
+
         AtomicBoolean ref = new AtomicBoolean();
         execute(ptr -> {
             ref.set(CWrapper.NSWindow.isZoomed(ptr));
@@ -1160,8 +1428,15 @@ public class CPlatformWindow extends CFRetainedResource implements PlatformWindo
         nativeBounds = new Rectangle(x, y, width, height);
         if (peer != null) {
             peer.notifyReshape(x, y, width, height);
+
+            if (logger.isLoggable(PlatformLogger.Level.FINE)) {
+                logger.fine("CPlatformWindow.deliverMoveResizeEvent(): byUser = {0} " +
+                        "isFullScreenAnimationOn = {1}", byUser, isFullScreenAnimationOn);
+            }
+
             // System-dependent appearance optimization.
-            if ((byUser && !oldB.getSize().equals(nativeBounds.getSize()))
+            if (bypassToHaveMoreFreezes
+                    || (byUser && !oldB.getSize().equals(nativeBounds.getSize()))
                     || isFullScreenAnimationOn) {
                 flushBuffers();
             }
@@ -1206,21 +1481,13 @@ public class CPlatformWindow extends CFRetainedResource implements PlatformWindo
         }
     }
 
-    /*
-     * Our focus model is synthetic and only non-simple window
-     * may become natively focusable window.
-     */
-    private boolean isNativelyFocusableWindow() {
-        if (peer == null) {
-            return false;
-        }
-
-        return !peer.isSimpleWindow() && target.getFocusableWindowState();
-    }
-
-    private boolean isBlocked() {
-        LWWindowPeer blocker = (peer != null) ? peer.getBlocker() : null;
-        return (blocker != null);
+    // returns a combination of SHOULD_BECOME_KEY/SHOULD_BECOME_MAIN relevant for the current window
+    private int getFocusableStyleBits() {
+        return (peer == null || target == null || !target.isFocusableWindow())
+                ? 0
+                : peer.isSimpleWindow()
+                    ? SHOULD_BECOME_KEY
+                    : SHOULD_BECOME_KEY | SHOULD_BECOME_MAIN;
     }
 
     /*
@@ -1229,30 +1496,39 @@ public class CPlatformWindow extends CFRetainedResource implements PlatformWindo
      * circumstances.
      */
     private void updateFocusabilityForAutoRequestFocus(boolean isFocusable) {
-        if (target.isAutoRequestFocus() || !isNativelyFocusableWindow()) return;
-        setStyleBits(SHOULD_BECOME_KEY | SHOULD_BECOME_MAIN, isFocusable); // set both bits at once
+        if (target.isAutoRequestFocus()) return;
+        int focusableStyleBits = getFocusableStyleBits();
+        if (focusableStyleBits == 0) return;
+        setStyleBits(SHOULD_BECOME_KEY | SHOULD_BECOME_MAIN,
+                isFocusable ? focusableStyleBits : 0); // set both bits at once
     }
 
-    private boolean checkBlockingAndOrder() {
-        LWWindowPeer blocker = (peer == null)? null : peer.getBlocker();
+    private void checkBlockingAndOrder() {
+        LWWindowPeerAPI blocker = (peer == null)? null : peer.getBlocker();
         if (blocker == null) {
-            return false;
+            // If it's not blocked, make sure it's above its siblings
+            orderAboveSiblings();
+            return;
         }
 
         if (blocker instanceof CPrinterDialogPeer) {
-            return true;
+            return;
         }
 
         CPlatformWindow pWindow = (CPlatformWindow)blocker.getPlatformWindow();
 
-        pWindow.orderAboveSiblings();
+        if (!pWindow.delayShowing()) {
+            pWindow.orderAboveSiblings();
 
-        pWindow.execute(ptr -> {
-            CWrapper.NSWindow.orderFrontRegardless(ptr);
-            CWrapper.NSWindow.makeKeyAndOrderFront(ptr);
-            CWrapper.NSWindow.makeMainWindow(ptr);
-        });
-        return true;
+            pWindow.execute(ptr -> {
+                if (logger.isLoggable(PlatformLogger.Level.FINE)) {
+                    logger.fine("Focus blocker " + Long.toHexString(ptr));
+                }
+                CWrapper.NSWindow.orderFrontRegardless(ptr);
+                CWrapper.NSWindow.makeKeyAndOrderFront(ptr);
+                CWrapper.NSWindow.makeMainWindow(ptr);
+            });
+        }
     }
 
     private boolean isIconified() {
@@ -1290,7 +1566,9 @@ public class CPlatformWindow extends CFRetainedResource implements PlatformWindo
         // which is going to become 'main window', are placed above their siblings.
         CPlatformWindow rootOwner = getRootOwner();
         if (rootOwner.isVisible() && !rootOwner.isIconified() && !rootOwner.isActive()) {
-            rootOwner.execute(CWrapper.NSWindow::orderFront);
+            if (rootOwner != this || !isTabbedWindow()) {
+                rootOwner.execute(CWrapper.NSWindow::orderFrontIfOnActiveSpace);
+            }
         }
 
         // Do not order child windows of iconified owner.
@@ -1314,7 +1592,7 @@ public class CPlatformWindow extends CFRetainedResource implements PlatformWindo
             if (p instanceof LWWindowPeer) {
                 CPlatformWindow pw = (CPlatformWindow)((LWWindowPeer)p).getPlatformWindow();
                 iconified = isIconified();
-                if (pw != null && pw.isVisible() && !iconified) {
+                if (pw != null && pw.isVisible() && !iconified && !pw.delayShowing()) {
                     // If the window is one of ancestors of 'main window' or is going to become main by itself,
                     // the window should be ordered above its siblings; otherwise the window is just ordered
                     // above its nearest parent.
@@ -1326,7 +1604,7 @@ public class CPlatformWindow extends CFRetainedResource implements PlatformWindo
                         }
                         pwUnder.execute(underPtr -> {
                             pw.execute(ptr -> {
-                                CWrapper.NSWindow.orderWindow(ptr, CWrapper.NSWindow.NSWindowAbove, underPtr);
+                                CWrapper.NSWindow.orderWindowIfOnActiveSpace(ptr, CWrapper.NSWindow.NSWindowAbove, underPtr);
                             });
                         });
                         pwUnder = pw;
@@ -1350,10 +1628,10 @@ public class CPlatformWindow extends CFRetainedResource implements PlatformWindo
     }
 
     protected void applyWindowLevel(Window target) {
-        if (target.isAlwaysOnTop() && target.getType() != Window.Type.POPUP) {
-            execute(ptr->CWrapper.NSWindow.setLevel(ptr, CWrapper.NSWindow.NSFloatingWindowLevel));
-        } else if (target.getType() == Window.Type.POPUP) {
-            execute(ptr->CWrapper.NSWindow.setLevel(ptr, CWrapper.NSWindow.NSPopUpMenuWindowLevel));
+        boolean popup = target.getType() == Window.Type.POPUP;
+        boolean alwaysOnTop = target.isAlwaysOnTop();
+        if (popup || alwaysOnTop || owner != null) {
+            execute(ptr -> nativeRaiseLevel(ptr, popup, !popup && !alwaysOnTop));
         }
     }
 
@@ -1371,36 +1649,102 @@ public class CPlatformWindow extends CFRetainedResource implements PlatformWindo
         }
         return false;
     }
+
+    private long createNSWindow(long nsViewPtr,
+                                long ownerPtr,
+                                long styleBits,
+                                double x,
+                                double y,
+                                double w,
+                                double h) {
+        return AWTThreading.executeWaitToolkit(() ->
+                nativeCreateNSWindow(nsViewPtr, ownerPtr, styleBits, x, y, w, h));
+    }
+
     // ----------------------------------------------------------------------
     //                          NATIVE CALLBACKS
     // ----------------------------------------------------------------------
 
     private void windowWillMiniaturize() {
+        logger.fine("windowWillMiniaturize");
         isIconifyAnimationActive = true;
     }
 
     private void windowDidBecomeMain() {
+        logger.fine("windowDidBecomeMain");
         lastBecomeMainTime = System.currentTimeMillis();
-        if (checkBlockingAndOrder()) return;
-        // If it's not blocked, make sure it's above its siblings
-        orderAboveSiblings();
+        checkBlockingAndOrder();
     }
 
     private void windowWillEnterFullScreen() {
         isFullScreenAnimationOn = true;
+        if (logger.isLoggable(PlatformLogger.Level.FINE)) {
+            logger.fine("windowWillEnterFullScreen: isFullScreenAnimationOn = {0}", isFullScreenAnimationOn);
+        }
     }
 
     private void windowDidEnterFullScreen() {
         isInFullScreen = true;
         isFullScreenAnimationOn = false;
+        if (logger.isLoggable(PlatformLogger.Level.FINE)) {
+            logger.fine("windowWillEnterFullScreen: isFullScreenAnimationOn = {0} isInFullScreen = {1}",
+                    isFullScreenAnimationOn, isInFullScreen);
+        }
     }
 
     private void windowWillExitFullScreen() {
         isFullScreenAnimationOn = true;
+        if (logger.isLoggable(PlatformLogger.Level.FINE)) {
+            logger.fine("windowWillExitFullScreen: isFullScreenAnimationOn = {0}", isFullScreenAnimationOn);
+        }
     }
 
     private void windowDidExitFullScreen() {
         isInFullScreen = false;
         isFullScreenAnimationOn = false;
+        if (logger.isLoggable(PlatformLogger.Level.FINE)) {
+            logger.fine("windowDidExitFullScreen: isFullScreenAnimationOn = {0} isInFullScreen = {1}",
+                    isFullScreenAnimationOn, isInFullScreen);
+        }
+    }
+
+    @JBRApi.Provides("java.awt.Window.CustomTitleBarPeer#update")
+    private static void updateCustomTitleBar(ComponentPeer peer) {
+        if (peer instanceof LWWindowPeer lwwp &&
+            lwwp.getPlatformWindow() instanceof CPlatformWindow cpw)  {
+            cpw.execute(CPlatformWindow::nativeUpdateCustomTitleBar);
+        }
+    }
+
+    @JBRApi.Provides("RoundedCornersManager")
+    private static void setRoundedCorners(Window window, Object params) {
+        Object peer = AWTAccessor.getComponentAccessor().getPeer(window);
+        if (peer instanceof CPlatformWindow) {
+            ((CPlatformWindow)peer).setRoundedCorners(params);
+        } else if (window instanceof RootPaneContainer) {
+            JRootPane rootpane = ((RootPaneContainer)window).getRootPane();
+            if (rootpane != null) {
+                rootpane.putClientProperty(WINDOW_CORNER_RADIUS, params);
+            }
+        }
+    }
+
+    private void setRoundedCorners(Object params) {
+        if (params instanceof Float) {
+            execute(ptr -> nativeSetRoundedCorners(ptr, (float) params, 0, 0));
+        } else if (params instanceof Object[]) {
+            Object[] values = (Object[]) params;
+            if (values.length == 3 && values[0] instanceof Float && values[1] instanceof Integer && values[2] instanceof Color) {
+                Color color = (Color) values[2];
+                execute(ptr -> nativeSetRoundedCorners(ptr, (float) values[0], (int) values[1], color.getRGB()));
+            }
+        }
+    }
+
+    @Override
+    public long getWindowHandle() {
+        final long[] handle = new long[1];
+        execute(ptr -> handle[0] = ptr);
+        return handle[0];
     }
 }

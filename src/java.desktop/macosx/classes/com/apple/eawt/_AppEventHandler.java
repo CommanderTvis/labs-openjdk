@@ -27,6 +27,8 @@ package com.apple.eawt;
 
 import java.awt.EventQueue;
 import java.awt.Frame;
+import java.awt.GraphicsDevice;
+import java.awt.GraphicsEnvironment;
 import java.awt.desktop.AboutEvent;
 import java.awt.desktop.AboutHandler;
 import java.awt.desktop.AppForegroundEvent;
@@ -64,9 +66,12 @@ import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import sun.awt.AppContext;
+import sun.awt.CGraphicsDevice;
 import sun.awt.SunToolkit;
+import sun.util.logging.PlatformLogger;
 
 class _AppEventHandler {
+    private static final PlatformLogger logger = PlatformLogger.getLogger(_AppEventHandler.class.getName());
     private static final int NOTIFY_ABOUT = 1;
     private static final int NOTIFY_PREFS = 2;
     private static final int NOTIFY_OPEN_APP = 3;
@@ -83,6 +88,7 @@ class _AppEventHandler {
     private static final int NOTIFY_SCREEN_WAKE = 14;
     private static final int NOTIFY_SYSTEM_SLEEP = 15;
     private static final int NOTIFY_SYSTEM_WAKE = 16;
+    private static final int NOTIFY_SCREEN_CHANGE_PARAMETERS = 17;
 
     private static final int REGISTER_USER_SESSION = 1;
     private static final int REGISTER_SCREEN_SLEEP = 2;
@@ -263,6 +269,18 @@ class _AppEventHandler {
                 break;
             case NOTIFY_SYSTEM_WAKE:
                 instance.systemSleepDispatcher.dispatch(new _NativeEvent(Boolean.FALSE));
+                break;
+            case NOTIFY_SCREEN_CHANGE_PARAMETERS:
+                if (logger.isLoggable(PlatformLogger.Level.FINE)) {
+                    logger.fine("NOTIFY_SCREEN_CHANGE_PARAMETERS");
+                }
+                if (AppContext.getAppContext() != null) {
+                    for (GraphicsDevice gd : GraphicsEnvironment.getLocalGraphicsEnvironment().getScreenDevices()) {
+                        if (gd instanceof CGraphicsDevice cgd) {
+                            cgd.displayParametersChanged();
+                        }
+                    }
+                }
                 break;
             default:
                 System.err.println("EAWT unknown native notification: " + code);

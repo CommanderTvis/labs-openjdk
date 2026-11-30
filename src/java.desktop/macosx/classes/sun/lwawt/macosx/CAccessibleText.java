@@ -29,6 +29,7 @@ import java.awt.Component;
 import java.awt.Point;
 import java.awt.Rectangle;
 import java.awt.geom.Rectangle2D;
+import java.awt.im.InputMethodRequests;
 import java.util.concurrent.Callable;
 
 import javax.accessibility.Accessible;
@@ -342,5 +343,67 @@ class CAccessibleText {
         if (line == null) return null;
 
         return new int[] { line.getStartOffset(), line.getEndOffset() };
+    }
+
+    static double[] getCaretRectangle(final Accessible a, final Component c) {
+        final double[] ret = new double[4];
+
+        if (a == null) return null;
+
+        return CAccessibility.invokeAndWait(new Callable<double[]>() {
+            public double[] call() throws Exception {
+                final Accessible sa = CAccessible.getSwingAccessible(a);
+                if (!(sa instanceof Component)) return null;
+
+                final Component component = (Component) sa;
+
+                final InputMethodRequests imr = component.getInputMethodRequests();
+                if (imr == null) return null;
+
+                final Rectangle caretRectangle = imr.getTextLocation(null);
+
+                if (caretRectangle == null) return null;
+
+                ret[0] = caretRectangle.getX();
+                ret[1] = caretRectangle.getY();
+                ret[2] = 1; // Use 1 as caret width.
+                ret[3] = caretRectangle.getHeight();
+
+                return ret;
+            }
+        }, c);
+    }
+
+    static void setText(final Accessible a, final Component c, final String newText) {
+        if (a == null) return;
+
+        CAccessibility.invokeLater(new Runnable() {
+            public void run() {
+                final AccessibleContext ac = a.getAccessibleContext();
+                if (ac == null) return;
+
+                final AccessibleEditableText aet = ac.getAccessibleEditableText();
+                if (aet == null) return;
+
+                aet.setTextContents(newText);
+            }
+        }, c);
+    }
+
+    static boolean isSetAccessibilityValueAllowed(final Accessible a, final Component c) {
+        if (a == null) return false;
+
+        return CAccessibility.invokeAndWait(new Callable<Boolean>() {
+            public Boolean call() throws Exception {
+                final AccessibleContext ac = a.getAccessibleContext();
+                if (ac == null || ac.getAccessibleEditableText() == null) return false;
+
+                final Accessible sa = CAccessible.getSwingAccessible(a);
+                if (sa instanceof JTextComponent textComponent) {
+                    return textComponent.isEditable() && textComponent.isEnabled();
+                }
+                return false;
+            }
+        }, c, false);
     }
 }

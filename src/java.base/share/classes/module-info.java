@@ -135,9 +135,11 @@ module java.base {
     exports javax.security.auth.x500;
     exports javax.security.cert;
 
-
     // additional qualified exports may be inserted at build time
     // see make/gensrc/GenModuleInfo.gmk
+
+    exports com.jetbrains.exported;
+    opens com.jetbrains.bootstrap;
 
     exports com.sun.crypto.provider to
         jdk.crypto.cryptoki;
